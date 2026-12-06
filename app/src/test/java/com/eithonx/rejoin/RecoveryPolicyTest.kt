@@ -1,6 +1,7 @@
 package com.eithonx.rejoin
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,28 +14,23 @@ class RecoveryPolicyTest {
     }
 
     @Test fun allPoliciesHaveANonAggressiveMinimumInterval() {
-        for (mode in RecoveryPolicy.Mode.values()) {
-            for (outcome in RecoveryPolicy.Outcome.values()) {
+        for (mode in RecoveryPolicy.Mode.entries) {
+            for (outcome in RecoveryPolicy.Outcome.entries) {
                 assertTrue(RecoveryPolicy.minutes(mode, outcome) >= 15)
             }
         }
     }
 
-    @Test fun successfulLoginAndInternetAreNotMistakenForPortal() {
-        assertEquals(RecoveryPolicy.Outcome.RECOVERED,
-            RecoveryPolicy.fromMessage("LOGIN VERIFIED — internet restored"))
-        assertEquals(RecoveryPolicy.Outcome.HEALTHY,
-            RecoveryPolicy.fromMessage("Internet online; no login necessary"))
-    }
-
-    @Test fun uncertaintyDoesNotTriggerLoginState() {
-        assertEquals(RecoveryPolicy.Outcome.UNKNOWN,
-            RecoveryPolicy.fromMessage("Network state uncertain; no password sent"))
-    }
-
-    @Test fun cooldownTakesPriorityOverPortal() {
-        assertEquals(RecoveryPolicy.Outcome.FAILED,
-            RecoveryPolicy.fromMessage("Portal detected; retry cooldown active"))
+    @Test fun stopsAutomaticSubmissionOnlyOnTerminalPortalOrRejectionStates() {
+        assertTrue(RecoveryPolicy.Outcome.REJECTED.stopsAutomaticSubmission)
+        assertTrue(RecoveryPolicy.Outcome.SECURE_PORTAL.stopsAutomaticSubmission)
+        assertTrue(RecoveryPolicy.Outcome.CERTIFICATE_ERROR.stopsAutomaticSubmission)
+        assertTrue(RecoveryPolicy.Outcome.UNSUPPORTED_PORTAL.stopsAutomaticSubmission)
+        assertFalse(RecoveryPolicy.Outcome.HEALTHY.stopsAutomaticSubmission)
+        assertFalse(RecoveryPolicy.Outcome.RECOVERED.stopsAutomaticSubmission)
+        assertFalse(RecoveryPolicy.Outcome.PORTAL.stopsAutomaticSubmission)
+        assertFalse(RecoveryPolicy.Outcome.COOLDOWN.stopsAutomaticSubmission)
+        assertFalse(RecoveryPolicy.Outcome.FAILED.stopsAutomaticSubmission)
     }
 
     @Test fun failureCooldownStartsShortAndBacksOffWithStreak() {

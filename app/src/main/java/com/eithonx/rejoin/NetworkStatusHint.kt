@@ -8,17 +8,32 @@ import android.net.NetworkCapabilities
 object NetworkStatusHint {
     fun requestAfterVerifiedOnline(context: Context, requiredNetwork: Network? = null): Boolean {
         val snapshot = WifiProbe.current(context, requiredNetwork) ?: return false
+        return requestAfterVerifiedOnline(context, snapshot)
+    }
+
+    internal fun requestAfterVerifiedOnline(context: Context, snapshot: WifiProbe.Snapshot): Boolean =
+        reportHint(context, snapshot, hasConnectivity = true, prefKey = "last_validation_hint")
+
+    internal fun reportPortalDetected(context: Context, snapshot: WifiProbe.Snapshot): Boolean =
+        reportHint(context, snapshot, hasConnectivity = false, prefKey = "last_portal_hint")
+
+    private fun reportHint(
+        context: Context,
+        snapshot: WifiProbe.Snapshot,
+        hasConnectivity: Boolean,
+        prefKey: String
+    ): Boolean {
         if (TrustedNetworks.find(context, snapshot) == null) return false
         val p = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
-        if (now - p.getLong("last_validation_hint", 0L) < 120000L) return false
-        val network = snapshot.network
+        if (now - p.getLong(prefKey, 0L) < 120_000L) return false
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        if (cm.getNetworkCapabilities(network)
-                ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true) return false
+        val isValidated = cm.getNetworkCapabilities(snapshot.network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+        if (isValidated == hasConnectivity) return false
         return try {
-            cm.reportNetworkConnectivity(network, true)
-            p.edit().putLong("last_validation_hint", now).apply()
+            cm.reportNetworkConnectivity(snapshot.network, hasConnectivity)
+            p.edit().putLong(prefKey, now).apply()
             true
         } catch (_: Exception) { false }
     }

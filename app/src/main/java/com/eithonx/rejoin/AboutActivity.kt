@@ -4,6 +4,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -41,9 +42,24 @@ class AboutActivity : RejoinActivity() {
             }
         }
 
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val savedPath = savedInstanceState?.getString(KEY_READY_APK)
+        val fromSaved = savedPath?.let(::File)?.takeIf(File::isFile)
+        ready = fromSaved ?: ReleaseUpdates.cachedUpdateFile(this, ReleaseUpdates.available)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        ready?.takeIf(File::isFile)?.let { outState.putString(KEY_READY_APK, it.absolutePath) }
+    }
+
     override fun onResume() {
         super.onResume()
         ReleaseUpdates.refresh(this)
+        if (ready == null) {
+            ready = ReleaseUpdates.cachedUpdateFile(this, ReleaseUpdates.available)
+        }
     }
 
     @Composable
@@ -102,7 +118,7 @@ class AboutActivity : RejoinActivity() {
                 ActionRow("Developer", "EithonX", R.drawable.ic_external) {
                     openLink("https://github.com/EithonX", "Developer")
                 }
-                HorizontalDivider()
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                 ActionRow("Releases", icon = R.drawable.ic_external) {
                     openLink(RELEASES_PAGE, "Releases")
                 }
@@ -128,6 +144,7 @@ class AboutActivity : RejoinActivity() {
     }
 
     private fun download(update: ReleaseUpdate) {
+        ready = null
         ReleaseUpdates.download(this, update) { file, error ->
             if (isDestroyed || isFinishing) return@download
             if (file != null) {
@@ -144,6 +161,10 @@ class AboutActivity : RejoinActivity() {
     }
 
     private fun install(file: File) {
+        if (Build.VERSION.SDK_INT < 24) {
+            openLink(ReleaseUpdates.available?.notesUrl ?: RELEASES_PAGE, "Release notes")
+            return
+        }
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.updates", file)
             startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
@@ -151,5 +172,9 @@ class AboutActivity : RejoinActivity() {
         } catch (_: ActivityNotFoundException) {
             notice("Installer unavailable", "Open the release page to install the APK manually.")
         }
+    }
+
+    companion object {
+        private const val KEY_READY_APK = "ready_apk_path"
     }
 }

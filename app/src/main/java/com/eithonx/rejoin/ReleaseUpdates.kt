@@ -76,6 +76,11 @@ internal object ReleaseUpdates {
                         release == null -> Check.NO_RELEASE
                         else -> Check.CURRENT
                     }
+                    if (check == Check.CURRENT) {
+                        worker.execute {
+                            File(app.cacheDir, "updates/$UPDATE_APK").delete()
+                        }
+                    }
                 } else check = if (result.exceptionOrNull() is FeedUnavailable) Check.NO_RELEASE
                     else Check.UNAVAILABLE
                 val retry = retryOnFailure
@@ -149,6 +154,7 @@ internal object ReleaseUpdates {
             val hash = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
             if (count != update.size || hash != update.sha256) throw InvalidApk()
             verifyPackage(context, partial, update)
+            if (apk.exists()) apk.delete()
             if (!partial.renameTo(apk)) throw IOException("Could not save verified update")
             return apk
         } finally {
@@ -156,21 +162,53 @@ internal object ReleaseUpdates {
         }
     }
 
+    internal fun cachedUpdateFile(context: Context, update: ReleaseUpdate?): File? {
+        if (update == null) return null
+        val apk = File(context.cacheDir, "updates/$UPDATE_APK")
+        if (!apk.isFile) return null
+        return runCatching {
+            verifyPackage(context, apk, update)
+            apk
+        }.getOrNull()
+    }
+
     @Suppress("DEPRECATION")
     private fun verifyPackage(context: Context, apk: File, update: ReleaseUpdate) {
         val pm = context.packageManager
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
             else PackageManager.GET_SIGNATURES
-        val archive = pm.getPackageArchiveInfo(apk.absolutePath, flags) ?: throw InvalidApk()
-        val installed = pm.getPackageInfo(context.packageName, flags)
+        val archive = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageArchiveInfo(apk.absolutePath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageArchiveInfo(apk.absolutePath, flags)
+        } ?: throw InvalidApk()
+        val installed = if (Build.VERSION.SDK_INT >= 33) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+        } else {
+            pm.getPackageInfo(context.packageName, flags)
+        }
         fun code(info: PackageInfo): Long = if (Build.VERSION.SDK_INT >= 28) info.longVersionCode
             else info.versionCode.toLong()
-        fun signatures(info: PackageInfo) = if (Build.VERSION.SDK_INT >= 28)
-            info.signingInfo?.apkContentsSigners.orEmpty().toSet()
-            else info.signatures.orEmpty().toSet()
-        val signer = signatures(installed)
+        fun signaturesMatch(installedInfo: PackageInfo, archiveInfo: PackageInfo): Boolean {
+            if (Build.VERSION.SDK_INT >= 28) {
+                val installedSigning = installedInfo.signingInfo ?: return false
+                val archiveSigning = archiveInfo.signingInfo ?: return false
+                val installedContents = installedSigning.apkContentsSigners.orEmpty().toSet()
+                val archiveContents = archiveSigning.apkContentsSigners.orEmpty().toSet()
+                if (installedContents.isEmpty() || archiveContents.isEmpty()) return false
+                if (installedSigning.hasMultipleSigners() || archiveSigning.hasMultipleSigners()) {
+                    return installedContents == archiveContents
+                }
+                val installedHistory = installedSigning.signingCertificateHistory.orEmpty().toSet() + installedContents
+                val archiveHistory = archiveSigning.signingCertificateHistory.orEmpty().toSet() + archiveContents
+                return (installedHistory intersect archiveHistory).isNotEmpty()
+            }
+            val installedSigs = installedInfo.signatures.orEmpty().toSet()
+            val archiveSigs = archiveInfo.signatures.orEmpty().toSet()
+            return installedSigs.isNotEmpty() && archiveSigs == installedSigs
+        }
         if (archive.packageName != installed.packageName || code(archive) <= code(installed) ||
-            archive.versionName != update.version || signer.isEmpty() || signatures(archive) != signer) {
+            archive.versionName != update.version || !signaturesMatch(installed, archive)) {
             throw InvalidApk()
         }
         if (Build.VERSION.SDK_INT >= 24 &&
@@ -186,9 +224,7 @@ internal object ReleaseUpdates {
     private fun transfer(input: InputStream, limit: Long, consume: (ByteArray, Int) -> Unit): Long {
         val buffer = ByteArray(8192)
         var total = 0L
-        val deadline = System.nanoTime() + 90_000_000_000L
         while (true) {
-            if (System.nanoTime() > deadline) throw IOException("Transfer timed out")
             val size = input.read(buffer)
             if (size < 0) return total
             total += size

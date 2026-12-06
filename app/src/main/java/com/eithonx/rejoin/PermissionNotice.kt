@@ -22,7 +22,11 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun PermissionNotice(issue: BackgroundHealth.Issue, onAction: () -> Unit) {
+internal fun PermissionNotice(
+    issue: BackgroundHealth.Issue,
+    onDismiss: (() -> Unit)? = null,
+    onAction: () -> Unit
+) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < .3f
     val container = if (dark) Color(0xFF392B20) else Color(0xFFFFEFD9)
     val ink = if (dark) Color(0xFFFFD5AC) else Color(0xFF56371D)
@@ -38,7 +42,12 @@ internal fun PermissionNotice(issue: BackgroundHealth.Issue, onAction: () -> Uni
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(issue.title, style = MaterialTheme.typography.titleSmall)
                 Text(issue.detail, style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = onAction) { Text(issue.action, color = ink) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onAction) { Text(issue.action, color = ink) }
+                    if (onDismiss != null) {
+                        TextButton(onClick = onDismiss) { Text("Dismiss", color = ink) }
+                    }
+                }
             }
         }
     }

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -51,7 +52,11 @@ class MainActivity : RejoinActivity() {
             },
             onActivity = { open(ActivityLogActivity::class.java) },
             onIssue = ::resolveBackgroundIssue,
-            onUpdate = { open(AboutActivity::class.java) })
+            onUpdate = { open(AboutActivity::class.java) },
+            onDismissIssue = {
+                prefs.edit().putBoolean("battery_notice_dismissed", true).apply()
+                render()
+            })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -72,7 +77,7 @@ class MainActivity : RejoinActivity() {
         val profile = wifi?.let { TrustedNetworks.find(this, it) }
         val hasProfiles = TrustedNetworks.all(this).isNotEmpty()
         val permitted = hasWifiAccess()
-        val locationOn = WifiProbe.locationEnabled(this)
+        val locationOn = Build.VERSION.SDK_INT < 27 || WifiProbe.locationEnabled(this)
         val account = profile?.let { CredentialVault.resolve(this, it) }
         val hasAccount = account != null
         val rejected = account != null && CredentialVault.wasRejected(this, account)
@@ -109,10 +114,12 @@ class MainActivity : RejoinActivity() {
                 "Allow Wi-Fi access") { requestWifiAccess() }
             !locationOn -> HomeStatus("Location is off",
                 "Turn on Location to identify your Wi-Fi.", ConnectionTone.ATTENTION,
-                "Open Location settings") { startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+                "Open Location settings") {
+                safeStartActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS), "Location settings")
+            }
             wifi == null -> HomeStatus("Waiting for Wi-Fi",
                 "Connect to a saved network to check your connection.", actionLabel = "Open Wi-Fi settings") {
-                startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+                safeStartActivity(Intent(Settings.ACTION_WIFI_SETTINGS), "Wi-Fi settings")
             }
             profile == null -> HomeStatus("Unsaved Wi-Fi",
                 "Save this network to use Rejoin here.", actionLabel = "Review this network") {
@@ -161,8 +168,16 @@ class MainActivity : RejoinActivity() {
             else -> HomeStatus("Connection unverified",
                 actionLabel = "Check connection") { runCheck(wifi, automatic = health.enabled) }
         }
+        if (health.issue != BackgroundHealth.Issue.OPTIMIZED &&
+            prefs.getBoolean("battery_notice_dismissed", false)) {
+            prefs.edit().remove("battery_notice_dismissed").apply()
+        }
         val issue = health.issue?.takeIf {
-            it.required && it != BackgroundHealth.Issue.PRECISE_LOCATION && it != BackgroundHealth.Issue.LOCATION_OFF
+            when (it) {
+                BackgroundHealth.Issue.PRECISE_LOCATION, BackgroundHealth.Issue.LOCATION_OFF -> false
+                BackgroundHealth.Issue.OPTIMIZED -> !prefs.getBoolean("battery_notice_dismissed", false)
+                else -> it.required
+            }
         }
         home = HomeUi(status, profile?.label ?: wifi?.ssid, automation, lastChecked, issue)
     }
@@ -182,7 +197,7 @@ class MainActivity : RejoinActivity() {
 
     private fun openWifiSettings() {
         recheckAfterWifiSettings = true
-        startActivity(Intent(Settings.ACTION_WIFI_SETTINGS))
+        safeStartActivity(Intent(Settings.ACTION_WIFI_SETTINGS), "Wi-Fi settings")
     }
 
     private fun currentObservation(profileId: String, wifi: WifiProbe.Snapshot): ConnectionObservation? =
@@ -217,7 +232,7 @@ class MainActivity : RejoinActivity() {
                             .write(editor, profile.id, wifi, check.details)
                         editor.apply()
                         if (check.state == InternetVerifier.State.ONLINE) {
-                            NetworkStatusHint.requestAfterVerifiedOnline(applicationContext)
+                            NetworkStatusHint.requestAfterVerifiedOnline(applicationContext, wifi)
                         }
                     }
                 }
@@ -248,56 +263,92 @@ class MainActivity : RejoinActivity() {
         if (RecoveryPrefs.enabled(this)) {
             RecoveryScheduler.schedulePeriodic(this)
             RecoveryScheduler.registerWifiEvents(this)
-            RecoveryScheduler.scheduleIdleCheck(this, force = false)
+            RecoveryScheduler.backgroundExecutor.execute {
+                RecoveryScheduler.scheduleIdleCheck(applicationContext, force = false)
+            }
         }
-        val callback = object : ConnectivityManager.NetworkCallback() {
-            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                ui.post {
-                    if (monitor !== this) return@post
-                    val wifi = WifiProbe.current(this@MainActivity)
-                    if (wifi?.network == network) {
-                        val state = systemState(network)
-                        val becameOnline = state == InternetVerifier.State.ONLINE &&
-                            (observedNetwork != network || androidState != state)
-                        if (observedNetwork != network) {
-                            observedNetwork = network
-                            androidChangedAt = 0L
-                        } else if (androidState != state) {
-                            androidChangedAt = System.currentTimeMillis()
-                            lastForegroundWifi = null
-                        }
-                        androidState = state
-                        if (becameOnline) {
-                            if (RecoveryPrefs.enabled(this@MainActivity)) {
-                                RecoveryScheduler.scheduleIdleCheck(this@MainActivity, force = false)
-                            }
-                            ReleaseUpdates.refresh(this@MainActivity, connectionRestored = true)
-                        } else if (state != InternetVerifier.State.ONLINE) {
-                            scheduleForegroundCheck()
-                        }
-                    }
-                    render()
+        val callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            object : ConnectivityManager.NetworkCallback(
+                ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO
+            ) {
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    WifiProbe.cacheFromCallback(network, capabilities)
+                    handleCapabilitiesChanged(this, network)
+                }
+
+                override fun onLost(network: Network) {
+                    WifiProbe.invalidateCache(network)
+                    handleNetworkLost(this, network)
                 }
             }
+        } else {
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    WifiProbe.cacheFromCallback(network, capabilities)
+                    handleCapabilitiesChanged(this, network)
+                }
 
-            override fun onLost(network: Network) {
-                ui.post {
-                    if (monitor !== this) return@post
-                    if (observedNetwork == network) {
-                        observedNetwork = null
-                        androidState = null
-                        lastForegroundWifi = null
-                    }
-                    render()
-                    scheduleForegroundCheck()
+                override fun onLost(network: Network) {
+                    WifiProbe.invalidateCache(network)
+                    handleNetworkLost(this, network)
                 }
             }
         }
         try {
             connectivity.registerNetworkCallback(RecoveryScheduler.wifiRequest(), callback)
             monitor = callback
-        } catch (_: RuntimeException) {
-            // The initial check still runs if Android refuses the callback.
+        } catch (_: RuntimeException) {}
+    }
+
+    private fun handleCapabilitiesChanged(
+        callback: ConnectivityManager.NetworkCallback,
+        network: Network
+    ) {
+        ui.post {
+            if (monitor !== callback) return@post
+            val wifi = WifiProbe.current(this@MainActivity)
+            if (wifi?.network == network) {
+                val state = systemState(network)
+                val becameOnline = state == InternetVerifier.State.ONLINE &&
+                    (observedNetwork != network || androidState != state)
+                if (observedNetwork != network) {
+                    observedNetwork = network
+                    androidChangedAt = 0L
+                } else if (androidState != state) {
+                    androidChangedAt = System.currentTimeMillis()
+                    lastForegroundWifi = null
+                }
+                androidState = state
+                if (becameOnline) {
+                    if (RecoveryPrefs.enabled(this@MainActivity)) {
+                        RecoveryScheduler.backgroundExecutor.execute {
+                            RecoveryScheduler.scheduleIdleCheck(applicationContext, wifiSnapshot = wifi, force = false)
+                        }
+                    }
+                    ReleaseUpdates.refresh(this@MainActivity, connectionRestored = true)
+                } else if (state != InternetVerifier.State.ONLINE) {
+                    scheduleForegroundCheck()
+                }
+            }
+            render()
+        }
+    }
+
+    private fun handleNetworkLost(
+        callback: ConnectivityManager.NetworkCallback,
+        network: Network
+    ) {
+        ui.post {
+            if (monitor !== callback) return@post
+            pendingRecovery?.let { ui.removeCallbacks(it) }
+            pendingRecovery = null
+            if (observedNetwork == network) {
+                observedNetwork = null
+                androidState = null
+                lastForegroundWifi = null
+            }
+            render()
+            scheduleForegroundCheck()
         }
     }
 

@@ -67,4 +67,25 @@ class PortalNotificationListenerTest {
             )
         )
     }
+
+    @Test fun filtersSystemUiNotificationsLikeAndroidSystem() {
+        assertTrue(
+            PortalNotificationListener.isPortalNotification(
+                packageName = "com.android.systemui",
+                channelId = "NETWORK_ALERTS",
+                tag = null,
+                title = "Sign in to network",
+                text = "CampusWiFi"
+            )
+        )
+        assertFalse(
+            PortalNotificationListener.isPortalNotification(
+                packageName = "com.android.systemui",
+                channelId = "SCREENSHOT",
+                tag = "screenshot",
+                title = "Screenshot saved",
+                text = "Tap to view"
+            )
+        )
+    }
 }

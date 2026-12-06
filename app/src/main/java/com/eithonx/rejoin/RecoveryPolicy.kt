@@ -10,7 +10,10 @@ object RecoveryPolicy {
         SECURE_PORTAL, CERTIFICATE_ERROR, UNSUPPORTED_PORTAL, PORTAL_FORM_FAILED, VERIFY_FAILED;
 
         val stopsAutomaticSubmission: Boolean
-            get() = this in listOf(REJECTED, SECURE_PORTAL, CERTIFICATE_ERROR, UNSUPPORTED_PORTAL)
+            get() = when (this) {
+                REJECTED, SECURE_PORTAL, CERTIFICATE_ERROR, UNSUPPORTED_PORTAL -> true
+                else -> false
+            }
     }
 
     fun minutes(mode: Mode, outcome: Outcome): Int = when (mode) {
@@ -26,21 +29,6 @@ object RecoveryPolicy {
             Outcome.RECOVERED -> 15
             Outcome.PORTAL, Outcome.COOLDOWN, Outcome.UNKNOWN -> 15
             else -> 20
-        }
-    }
-
-    fun fromMessage(message: String): Outcome {
-        val text = message.lowercase()
-        return when {
-            text.contains("login verified") || text.contains("verified automatically") ||
-                text.contains("restored") -> Outcome.RECOVERED
-            text.contains("already online") || text.contains("internet online") ||
-                text.contains("no authentication needed") || text.startsWith("online") ||
-                text.contains("connected") && !text.contains("not connected") -> Outcome.HEALTHY
-            text.contains("failed") || text.contains("retry cooldown") ||
-                text.contains("not yet verified") -> Outcome.FAILED
-            text.contains("portal detected") || text.contains("sign-in required") -> Outcome.PORTAL
-            else -> Outcome.UNKNOWN
         }
     }
 
@@ -63,15 +51,20 @@ object RecoveryPrefs {
     fun enabled(context: Context): Boolean = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
         .getBoolean("auto_enabled", false)
     fun enable(context: Context): Boolean {
-        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
-        val wasEnabled = enabled(context)
+        val appCtx = context.applicationContext
+        val prefs = appCtx.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val wasEnabled = enabled(appCtx)
         if (!prefs.edit().putBoolean("auto_enabled", true).commit()) return false
-        if (!RecoveryScheduler.schedule(context, 15_000L)) {
+        if (!RecoveryScheduler.schedulePeriodic(appCtx)) {
             prefs.edit().putBoolean("auto_enabled", wasEnabled).commit()
             return false
         }
-        RecoveryScheduler.registerWifiEvents(context)
-        if (!wasEnabled) ActivityHistory.record(context, "Auto sign-in enabled")
+        RecoveryScheduler.registerWifiEvents(appCtx)
+        RecoveryScheduler.backgroundExecutor.execute {
+            RecoveryScheduler.scheduleEvent(appCtx, 15_000L)
+            RecoveryScheduler.scheduleIdleCheck(appCtx, force = false)
+        }
+        if (!wasEnabled) ActivityHistory.record(appCtx, "Auto sign-in enabled")
         return true
     }
 

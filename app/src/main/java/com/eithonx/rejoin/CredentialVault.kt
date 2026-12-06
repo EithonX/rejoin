@@ -2,11 +2,13 @@ package com.eithonx.rejoin
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -36,25 +38,50 @@ object CredentialVault {
     private const val KEY = "encrypted_accounts_v2"
     private const val MAX_ACCOUNTS = 16
 
-    private fun secretKey(create: Boolean): SecretKey? {
-        val ks = KeyStore.getInstance("AndroidKeyStore")
-        ks.load(null)
-        if (!ks.containsAlias(ALIAS)) {
-            if (!create) return null
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            generator.init(KeyGenParameterSpec.Builder(ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256).build())
-            generator.generateKey()
-        }
-        return (ks.getEntry(ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
+    private fun generateSecretKey(): SecretKey {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(KeyGenParameterSpec.Builder(ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).build())
+        return generator.generateKey()
     }
 
-    private fun encrypt(clear: ByteArray): String {
+    private fun secretKey(create: Boolean, allowRegenerate: Boolean = false): SecretKey? {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+        ks.load(null)
+        if (ks.containsAlias(ALIAS)) {
+            try {
+                return (ks.getEntry(ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
+            } catch (e: Exception) {
+                if (create && allowRegenerate &&
+                    (e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException)) {
+                    runCatching { ks.deleteEntry(ALIAS) }
+                } else {
+                    throw e
+                }
+            }
+        }
+        if (!create) return null
+        return generateSecretKey()
+    }
+
+    private fun encrypt(clear: ByteArray, allowRegenerate: Boolean): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey(true))
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey(create = true, allowRegenerate = allowRegenerate))
+        } catch (e: Exception) {
+            if (allowRegenerate &&
+                (e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException)) {
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                runCatching { ks.deleteEntry(ALIAS) }
+                cipher.init(Cipher.ENCRYPT_MODE, generateSecretKey())
+            } else {
+                throw e
+            }
+        }
         val packed = cipher.iv + cipher.doFinal(clear)
         return Base64.encodeToString(packed, Base64.NO_WRAP)
     }
@@ -98,11 +125,12 @@ object CredentialVault {
                 .put("user", a.user).put("password", a.password).put("revision", a.revision))
         }
         json.put("accounts", accounts)
+        val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val isFreshVault = prefs.getString(KEY, null) == null && prefs.getString(LEGACY, null) == null
         val clear = json.toString().toByteArray(Charsets.UTF_8)
-        val packed = try { encrypt(clear) } catch (_: Exception) { return false }
+        val packed = try { encrypt(clear, allowRegenerate = isFreshVault) } catch (_: Exception) { return false }
         finally { clear.fill(0) }
-        return context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-            .putString(KEY, packed).commit()
+        return prefs.edit().putString(KEY, packed).commit()
     }
 
     private fun load(context: Context): Vault? {
@@ -282,15 +310,18 @@ object CredentialVault {
     fun hasLoginFor(context: Context, profile: TrustedNetworks.Profile): Boolean =
         resolve(context, profile) != null
 
-    // Small compatibility surface for older beta code.
     @Synchronized
-    fun save(context: Context, username: String, password: String): Boolean =
-        upsert(context, defaultId(context), "Wi-Fi login", username, password)
+    fun isCorrupted(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val hasStored = prefs.getString(KEY, null) != null || prefs.getString(LEGACY, null) != null
+        return hasStored && load(context) == null
+    }
 
     @Synchronized
-    fun read(context: Context): Credentials? {
-        val selected = defaultId(context) ?: return null
-        return get(context, selected)
+    fun resetCorrupted(context: Context): Boolean {
+        if (!isCorrupted(context)) return false
+        clear(context)
+        return true
     }
 
     @Synchronized

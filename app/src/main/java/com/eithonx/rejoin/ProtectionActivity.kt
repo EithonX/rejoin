@@ -1,5 +1,6 @@
 package com.eithonx.rejoin
 
+import android.os.Build
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -72,7 +73,7 @@ class ProtectionActivity : RejoinActivity() {
                     ActionRow(
                         "Portal notification trigger",
                         if (listenerEnabled) "On · Instant wake" else "Off · Optional"
-                    ) { openNotificationListenerSettings() }
+                    ) { openNotificationTrigger(listenerEnabled) }
                 }
                 if (health.lastRun > 0) BodyText("Last check " +
                     DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(health.lastRun)))
@@ -98,14 +99,39 @@ class ProtectionActivity : RejoinActivity() {
         revision++
     }
 
+    private fun openNotificationTrigger(listenerEnabled: Boolean) {
+        if (listenerEnabled || Build.VERSION.SDK_INT < 33) {
+            openNotificationListenerSettings()
+            return
+        }
+        showDialog { dismiss ->
+            AlertDialog(
+                onDismissRequest = dismiss,
+                title = { Text("Allow restricted settings first") },
+                text = {
+                    Text("On Android 13+, sideloaded apps need restricted settings enabled before Notification access can be turned on.\n\nOpen App Info → ⋮ menu → Allow restricted settings, then enable Rejoin in Notification access.")
+                },
+                dismissButton = {
+                    TextButton(onClick = { dismiss(); openAppSettings() }) { Text("App Info") }
+                },
+                confirmButton = {
+                    TextButton(onClick = { dismiss(); openNotificationListenerSettings() }) {
+                        Text("Notification access")
+                    }
+                }
+            )
+        }
+    }
+
     private fun choosePace(current: RecoveryPolicy.Mode) {
         showDialog { dismiss ->
             AlertDialog(
                 onDismissRequest = dismiss,
                 title = { Text("Fallback check frequency") },
                 text = {
-                    ListGroup {
-                        RecoveryPolicy.Mode.entries.forEach { mode ->
+                    Column {
+                        RecoveryPolicy.Mode.entries.forEachIndexed { index, mode ->
+                            if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                             val interval = if (mode == RecoveryPolicy.Mode.BALANCED) "30" else "15"
                             val detail = "About every $interval min" + if (mode == current) " · Selected" else ""
                             ActionRow(mode.label, detail) {
@@ -113,7 +139,9 @@ class ProtectionActivity : RejoinActivity() {
                                 prefs.edit().putString("recovery_mode", value).apply()
                                 if (RecoveryPrefs.enabled(this)) {
                                     RecoveryScheduler.schedulePeriodic(this)
-                                    RecoveryScheduler.scheduleIdleCheck(this, force = true)
+                                    RecoveryScheduler.backgroundExecutor.execute {
+                                        RecoveryScheduler.scheduleIdleCheck(applicationContext, force = true)
+                                    }
                                 }
                                 dismiss()
                                 revision++
@@ -121,7 +149,8 @@ class ProtectionActivity : RejoinActivity() {
                         }
                     }
                 },
-                confirmButton = { TextButton(onClick = dismiss) { Text("Cancel") } }
+                dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+                confirmButton = {}
             )
         }
     }

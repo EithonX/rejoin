@@ -30,7 +30,7 @@ object BackgroundHealth {
         val issue = when {
             context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
                 PackageManager.PERMISSION_GRANTED -> Issue.PRECISE_LOCATION
-            !WifiProbe.locationEnabled(context) -> Issue.LOCATION_OFF
+            Build.VERSION.SDK_INT >= 27 && !WifiProbe.locationEnabled(context) -> Issue.LOCATION_OFF
             Build.VERSION.SDK_INT >= 29 &&
                 context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) !=
                 PackageManager.PERMISSION_GRANTED -> Issue.BACKGROUND_LOCATION

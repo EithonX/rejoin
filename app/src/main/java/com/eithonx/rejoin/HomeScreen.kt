@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
@@ -45,6 +46,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 internal enum class ConnectionTone { NEUTRAL, ONLINE, ATTENTION, ERROR, WORKING }
 
@@ -76,7 +78,8 @@ internal fun HomeScreen(
     onAutomation: () -> Unit,
     onActivity: () -> Unit,
     onIssue: (BackgroundHealth.Issue) -> Unit,
-    onUpdate: () -> Unit
+    onUpdate: () -> Unit,
+    onDismissIssue: (() -> Unit)? = null
 ) {
     RejoinPage("Rejoin", wordmark = true, actions = {
         IconButton(onClick = onSettings) {
@@ -85,7 +88,12 @@ internal fun HomeScreen(
     }) {
         ConnectionCard(ui.status, ui.network)
         if (updateVersion != null) UpdateBanner(updateVersion, onUpdate)
-        ui.issue?.let { PermissionNotice(it) { onIssue(it) } }
+        ui.issue?.let { issue ->
+            PermissionNotice(
+                issue,
+                onDismiss = if (!issue.required) onDismissIssue else null
+            ) { onIssue(issue) }
+        }
         SectionLabel("Connection")
         ListGroup {
             ActionRow("Auto sign-in", ui.automation, R.drawable.ic_shield, onAutomation)
@@ -149,8 +157,12 @@ private fun ConnectionCard(status: HomeStatus, network: String?) {
                             transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(100)) },
                             label = "Connection status"
                         ) { title ->
-                            Text(title, Modifier.semantics { heading() },
-                                style = MaterialTheme.typography.headlineLarge)
+                            val titleStyle = if (title.length > 12) {
+                                MaterialTheme.typography.headlineMedium.copy(fontSize = 27.sp, lineHeight = 32.sp)
+                            } else {
+                                MaterialTheme.typography.headlineLarge.copy(fontSize = 32.sp, lineHeight = 37.sp)
+                            }
+                            Text(title, Modifier.semantics { heading() }, style = titleStyle)
                         }
                     }
                     if (network != null) {
@@ -165,7 +177,7 @@ private fun ConnectionCard(status: HomeStatus, network: String?) {
                 if (LocalDensity.current.fontScale < 1.25f) {
                     RelayArtwork(
                         if (status.tone == ConnectionTone.ONLINE) RelayScene.CONNECTED else RelayScene.WAITING,
-                        Modifier.fillMaxWidth(0.44f).height(114.dp)
+                        Modifier.width(112.dp).height(104.dp)
                     )
                 }
             }

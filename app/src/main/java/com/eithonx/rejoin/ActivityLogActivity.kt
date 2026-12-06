@@ -34,7 +34,7 @@ class ActivityLogActivity : RejoinActivity() {
             else {
                 ListGroup {
                     events.forEachIndexed { index, event ->
-                        if (index > 0) HorizontalDivider()
+                        if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                         Column(Modifier.fillMaxWidth().padding(16.dp)) {
                             Text(event.event, style = MaterialTheme.typography.titleSmall)
                             BodyText(formatter.format(Date(event.time)))

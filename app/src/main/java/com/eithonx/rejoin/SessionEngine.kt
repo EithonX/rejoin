@@ -8,9 +8,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 object SessionEngine {
-    data class Result(val message: String, val outcome: Outcome, val busy: Boolean = false)
+    data class Result(
+        val message: String,
+        val outcome: Outcome,
+        val busy: Boolean = false,
+        val wifi: WifiProbe.Snapshot? = null
+    )
 
     private val running = AtomicBoolean(false)
+    private val pendingBackgroundCheck = AtomicBoolean(false)
+    @Volatile
+    private var pendingNetwork: Network? = null
 
     fun run(
         context: Context,
@@ -23,7 +31,14 @@ object SessionEngine {
         onSubmitting: () -> Unit = {}
     ): Result {
         if (!running.compareAndSet(false, true)) {
+            if (!userInitiated) {
+                pendingNetwork = requiredNetwork
+                pendingBackgroundCheck.set(true)
+            }
             return Result("Another connection check is running", Outcome.UNKNOWN, busy = true)
+        }
+        if (!userInitiated) {
+            RecoveryScheduler.recordBackgroundStart(context)
         }
         val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
         var checkedWifi: WifiProbe.Snapshot? = null
@@ -52,7 +67,7 @@ object SessionEngine {
                 else -> null
             }
             if (event != null) ActivityHistory.record(context, event)
-            return Result(message, outcome)
+            return Result(message, outcome, wifi = checkedWifi)
         }
 
         try {
@@ -71,7 +86,7 @@ object SessionEngine {
             checkedProfileId = trusted.id
 
             progress("Checking internet on the saved Wi-Fi")
-            val initial = InternetVerifier.check(context, snapshot.network)
+            val initial = InternetVerifier.check(context, snapshot)
             state = initial.state
             val initialOutcome = ConnectionObservation.outcomeFor(state)
             if (state == State.ONLINE) {
@@ -82,6 +97,9 @@ object SessionEngine {
                     }
                 }
                 return finish(Outcome.HEALTHY, "Internet online")
+            }
+            if (state == State.PORTAL) {
+                NetworkStatusHint.reportPortalDetected(context, snapshot)
             }
             if (initialOutcome.stopsAutomaticSubmission) return finish(initialOutcome, initial.details)
             if (state != State.PORTAL && !explicitlyLoggedOut) return finish(initialOutcome, initial.details)
@@ -102,10 +120,11 @@ object SessionEngine {
                 if (!skipConfirmDelay && portalPath == null) {
                     progress("Confirming the sign-in page")
                     Thread.sleep(Random.nextLong(2_000L, 7_001L))
-                    val confirmed = InternetVerifier.check(context, snapshot.network)
+                    val confirmed = InternetVerifier.check(context, snapshot)
                     state = confirmed.state
                     if (state != State.PORTAL)
                         return finish(ConnectionObservation.outcomeFor(state), confirmed.details)
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
                     portalPath = confirmed.portalPath
                 }
             }
@@ -153,7 +172,7 @@ object SessionEngine {
 
             progress("Verifying internet after sign-in")
             Thread.sleep(1_200L)
-            val confirmed = InternetVerifier.check(context, snapshot.network)
+            val confirmed = InternetVerifier.check(context, snapshot)
             state = confirmed.state
             if (state == State.ONLINE) {
                 CredentialVault.recordRejection(context, account, rejected = false)
@@ -163,7 +182,7 @@ object SessionEngine {
                     .putLong("last_success_" + trusted.id, System.currentTimeMillis())
                     .remove("manual_test_until")
                     .apply()
-                NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot.network)
+                NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot)
                 return finish(Outcome.RECOVERED, "Internet restored")
             }
             CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
@@ -180,6 +199,16 @@ object SessionEngine {
             return finish(Outcome.FAILED, "Connection check failed (" + e.javaClass.simpleName + ")")
         } finally {
             running.set(false)
+            if (pendingBackgroundCheck.compareAndSet(true, false)) {
+                val nextNetwork = pendingNetwork
+                pendingNetwork = null
+                RecoveryScheduler.scheduleEvent(
+                    context.applicationContext,
+                    delayMs = 5_000L,
+                    network = nextNetwork,
+                    skipCandidateCheck = true
+                )
+            }
         }
     }
 }

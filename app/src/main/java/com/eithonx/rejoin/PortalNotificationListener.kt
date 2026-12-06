@@ -13,11 +13,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 class PortalNotificationListener : NotificationListenerService() {
-    private val worker = Executors.newSingleThreadExecutor()
     private val lastTriggeredAt = AtomicLong(0L)
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -36,37 +34,38 @@ class PortalNotificationListener : NotificationListenerService() {
         val now = SystemClock.elapsedRealtime()
         val prev = lastTriggeredAt.get()
         if (prev > 0L && now - prev < 5_000L) return
-        if (!lastTriggeredAt.compareAndSet(prev, now)) return
 
-        worker.execute {
-            RecoveryScheduler.recordBackgroundStart(appCtx)
-            val result = try {
-                SessionEngine.run(
+        RecoveryScheduler.backgroundExecutor.execute {
+            try {
+                val result = try {
+                    SessionEngine.run(
+                        appCtx,
+                        requiredNetwork = portalNetwork,
+                        skipConfirmDelay = true
+                    )
+                } catch (_: RuntimeException) {
+                    SessionEngine.Result("Background check couldn’t finish", RecoveryPolicy.Outcome.FAILED)
+                }
+                if (!result.busy) {
+                    lastTriggeredAt.set(SystemClock.elapsedRealtime())
+                }
+                RecoveryScheduler.finishBackgroundRun(
                     appCtx,
-                    requiredNetwork = portalNetwork,
-                    skipConfirmDelay = true
+                    result,
+                    RecoveryScheduler.WAKE_SOURCE_NOTIFICATION
                 )
-            } catch (_: RuntimeException) {
-                SessionEngine.Result("Background check couldn’t finish", RecoveryPolicy.Outcome.FAILED)
+            } finally {
+                Thread.interrupted()
             }
-            RecoveryScheduler.finishBackgroundRun(
-                appCtx,
-                result,
-                RecoveryScheduler.WAKE_SOURCE_NOTIFICATION
-            )
         }
-    }
-
-    override fun onDestroy() {
-        worker.shutdownNow()
-        super.onDestroy()
     }
 
     private fun findPortalWifiNetwork(cm: ConnectivityManager): Network? {
         var unvalidatedWifi: Network? = null
         for (network in cm.allNetworks) {
             val caps = cm.getNetworkCapabilities(network) ?: continue
-            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) continue
             if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) return network
             if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) && unvalidatedWifi == null) {
                 unvalidatedWifi = network
@@ -78,6 +77,7 @@ class PortalNotificationListener : NotificationListenerService() {
     companion object {
         private val PORTAL_PACKAGES = setOf(
             "android",
+            "com.android.systemui",
             "com.android.networkstack",
             "com.google.android.networkstack",
             "com.android.captiveportallogin",
@@ -92,7 +92,7 @@ class PortalNotificationListener : NotificationListenerService() {
             text: String?
         ): Boolean {
             if (packageName !in PORTAL_PACKAGES) return false
-            if (packageName != "android") return true
+            if (packageName != "android" && packageName != "com.android.systemui") return true
             if (channelId?.contains("network", ignoreCase = true) == true) return true
             if (tag?.contains("network", ignoreCase = true) == true ||
                 tag?.contains("connectivity", ignoreCase = true) == true ||

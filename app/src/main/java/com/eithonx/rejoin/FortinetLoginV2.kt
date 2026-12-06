@@ -2,20 +2,14 @@ package com.eithonx.rejoin
 
 import android.content.Context
 import android.net.Network
-import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
-/**
- * Native FortiGate login client. Only targets the configured CU gateway on the
- * explicitly trusted Wi-Fi. Does not blindly follow cross-host redirects.
- */
 object FortinetLoginV2 {
     private const val GATEWAY = FortinetPortal.HOST
     private const val PORT = FortinetPortal.PORT
-    private const val CHECK_HOST = "connectivitycheck.gstatic.com"
 
     enum class Submission { SENT, REJECTED, FORM_UNAVAILABLE, SECURE_PORTAL, UNSUPPORTED_PORTAL, CANCELLED }
     data class Outcome(val status: Submission, val summary: String)
@@ -45,7 +39,6 @@ object FortinetLoginV2 {
         }
     }
 
-    /** Strictly bounded HTTP/1.1 client to handle CU's incomplete close behavior. */
     private fun http(
         network: Network,
         destination: String,
@@ -57,7 +50,7 @@ object FortinetLoginV2 {
         cookie: String = ""
     ): Reply? {
         if (!validIpv4(destination) || port !in listOf(80, PORT)) return null
-        if (host != GATEWAY && host != CHECK_HOST) return null
+        if (host != GATEWAY) return null
         if (method !in listOf("GET", "POST")) return null
         if (method == "POST" && (destination != GATEWAY || port != PORT)) return null
         if (path.contains('\r') || path.contains('\n') || !path.startsWith("/")) return null
@@ -65,6 +58,7 @@ object FortinetLoginV2 {
         var socket: java.net.Socket? = null
         return try {
             socket = network.socketFactory.createSocket()
+            FortinetPortal.registerActiveSocket(socket)
             val ip = InetAddress.getByAddress(destination.split('.').map { it.toInt().toByte() }.toByteArray())
             socket.connect(InetSocketAddress(ip, port), 3500)
             socket.soTimeout = 3500
@@ -73,7 +67,7 @@ object FortinetLoginV2 {
                 .append("Host: ").append(host)
             if (port != 80) h.append(':').append(port)
             h.append("\r\nConnection: close\r\nAccept: text/html\r\nAccept-Encoding: identity\r\n")
-                .append("User-Agent: Mozilla/5.0 (Android; CampusAutoConnect)\r\n")
+                .append("User-Agent: Rejoin/").append(BuildConfig.VERSION_NAME).append("\r\n")
             if (cookie.isNotBlank()) h.append("Cookie: ").append(cookie).append("\r\n")
             if (body != null) h.append("Content-Type: application/x-www-form-urlencoded\r\n")
                 .append("Content-Length: ").append(body.size).append("\r\n")
@@ -82,35 +76,21 @@ object FortinetLoginV2 {
             if (body != null) socket.getOutputStream().write(body)
             socket.getOutputStream().flush()
 
-            val buf = ByteArray(2048)
-            val out = ByteArrayOutputStream()
-            while (out.size() < 98304) {
-                val n = try {
-                    socket.getInputStream().read(buf, 0, minOf(buf.size, 98304 - out.size()))
-                } catch (e: java.net.SocketTimeoutException) {
-                    if (out.size() == 0) throw e
-                    break
-                } catch (e: java.net.SocketException) {
-                    if (out.size() == 0) throw e
-                    break
-                }
-                if (n <= 0) break
-                out.write(buf, 0, n)
-            }
-            val text = out.toString(StandardCharsets.ISO_8859_1.name())
+            val text = FortinetPortal.readHttpResponse(socket.getInputStream(), 98304) ?: return null
             val cut = text.indexOf("\r\n\r\n")
             if (cut < 0) return null
             val headers = text.substring(0, cut)
             val code = Regex("""^HTTP/\d(?:\.\d)?\s+(\d{3})""")
                 .find(headers)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return null
             var payload = text.substring(cut + 4)
-            if (headers.contains("Transfer-Encoding: chunked", ignoreCase = true)) {
+            if (FortinetPortal.isChunkedTransfer(headers)) {
                 payload = unchunk(payload) ?: return null
             }
             Reply(code, headers, payload.take(65536))
         } catch (_: Exception) {
             null
         } finally {
+            socket?.let(FortinetPortal::unregisterActiveSocket)
             try { socket?.close() } catch (_: Exception) {}
         }
     }
@@ -132,6 +112,8 @@ object FortinetLoginV2 {
         return null
     }
 
+    private val commentRegex = Regex("""<!--.*?-->""", setOf(RegexOption.DOT_MATCHES_ALL))
+    private val formBlockRegex = Regex("""<form\b([^>]*)>(.*?)</form\s*>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val attrRegex = Regex("""([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
     private fun attrs(tag: String): Map<String, String> =
         attrRegex.findAll(tag).associate { it.groupValues[1].lowercase() to
@@ -141,25 +123,42 @@ object FortinetLoginV2 {
     private fun htmlUnescape(value: String): String = value.replace("&amp;", "&")
         .replace("&quot;", "\"").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">")
 
-    private fun formValues(html: String): List<Pair<String, String>> =
+    private fun formValues(formBody: String): List<Pair<String, String>> =
         Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE)
-            .findAll(html)
+            .findAll(formBody)
             .map { attrs(it.value) }
             .filter { it.containsKey("name") }
             .map { (it["name"] ?: "") to htmlUnescape(it["value"] ?: "") }
             .toList()
 
+    internal data class ParsedForm(
+        val attributes: Map<String, String>,
+        val fields: List<Pair<String, String>>
+    ) {
+        val hasFreshMagic: Boolean
+            get() = fields.firstOrNull { it.first.equals("magic", true) }?.second?.isNotBlank() == true
+    }
+
+    internal fun extractLoginForm(html: String): ParsedForm? {
+        val clean = html.replace(commentRegex, "")
+        for (match in formBlockRegex.findAll(clean)) {
+            val formAttrs = attrs(match.groupValues[1])
+            val fields = formValues(match.groupValues[2])
+            val hasLoginFields = listOf("magic", "username", "password").all { key ->
+                fields.any { it.first.equals(key, true) }
+            }
+            if (hasLoginFields) return ParsedForm(formAttrs, fields)
+        }
+        return null
+    }
+
     private data class Page(val reply: Reply, val source: String, val cookies: String)
 
-    private fun hasFreshMagic(html: String): Boolean {
-        val values = formValues(html)
-        return values.firstOrNull { it.first.equals("magic", true) }
-            ?.second?.isNotBlank() == true
-    }
+    private fun hasFreshMagic(html: String): Boolean =
+        extractLoginForm(html)?.hasFreshMagic == true
 
     private fun getPage(
         network: Network,
-        context: Context,
         portalPath: String?,
         report: (String) -> Unit
     ): Page? {
@@ -182,24 +181,6 @@ object FortinetLoginV2 {
             report("Opening the detected sign-in page")
             open(path, "detected redirect")?.let { return it }
         }
-        val pref = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
-        val cachedIp = pref.getString("probe_ip", null)
-        if (cachedIp != null && validIpv4(cachedIp)) {
-            report("Fetching login session from the captive redirect")
-            val start = http(network, cachedIp, 80, CHECK_HOST, "/generate_204")
-            if (start != null) {
-                if (start.code == 204) return null // Someone has already restored internet
-                val location = start.header("Location")
-                if (start.code in 300..399) {
-                    redirectIssue(location, fromGateway = false)?.let { throw PortalRedirect(it) }
-                }
-                val path = FortinetPortal.redirectPath(location, start.body)
-                if (path != null) open(path, "captive redirect")?.let { return it }
-                if (start.code == 200 && hasFreshMagic(start.body)) {
-                    return Page(start, "intercepted HTML", start.cookie())
-                }
-            }
-        }
         report("Opening the sign-in page")
         return open("/login?", "direct login")
     }
@@ -212,26 +193,21 @@ object FortinetLoginV2 {
     ): Outcome {
         report("Starting a new sign-in session")
         val page = try {
-            getPage(network, context, portalPath, report)
+            getPage(network, portalPath, report)
         } catch (e: PortalRedirect) {
             return Outcome(e.status, "The sign-in page redirected before password submission")
         } ?: return Outcome(Submission.FORM_UNAVAILABLE, "No sign-in form with a fresh session token was found")
-        val form = Regex("""<form\b[^>]*>""", RegexOption.IGNORE_CASE)
-            .find(page.reply.body)?.value
-            ?: return Outcome(Submission.FORM_UNAVAILABLE, "No login form detected; no password sent")
-        val formAttrs = attrs(form)
+        val parsedForm = extractLoginForm(page.reply.body)
+            ?: return Outcome(Submission.FORM_UNAVAILABLE, "No login form with required fields detected; no password sent")
+        val formAttrs = parsedForm.attributes
         val action = formAttrs["action"] ?: "/"
         val target = FortinetPortal.requestPath(htmlUnescape(action), fromGateway = true)
         if (!formAttrs["method"].equals("post", true) || target == null) {
             return Outcome(Submission.FORM_UNAVAILABLE, "Unexpected form destination; no password sent")
         }
-        val fields = formValues(page.reply.body)
-        if (!listOf("magic", "username", "password").all { key ->
-                fields.any { it.first.equals(key, true) }
-            }) return Outcome(Submission.FORM_UNAVAILABLE, "Required fields missing; no password sent")
-        if (!hasFreshMagic(page.reply.body)) return Outcome(Submission.FORM_UNAVAILABLE, "Empty session token; no password sent")
+        if (!parsedForm.hasFreshMagic) return Outcome(Submission.FORM_UNAVAILABLE, "Empty session token; no password sent")
         val params = mutableListOf<Pair<String, String>>()
-        for ((name, value) in fields) {
+        for ((name, value) in parsedForm.fields) {
             when {
                 name.equals("username", true) -> params.add("username" to username)
                 name.equals("password", true) -> params.add("password" to password)
@@ -247,7 +223,6 @@ object FortinetLoginV2 {
         report("Stage 2: Submitting the FortiGate form")
         val reply = http(network, GATEWAY, PORT, GATEWAY, target, "POST", bytes, page.cookies)
         bytes.fill(0)
-        // Do not infer a successful login solely from a 200 or 302.
         if (reply == null) {
             return Outcome(Submission.SENT, "POST attempted; server response was incomplete. Form source: " + page.source)
         }

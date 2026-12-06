@@ -1,9 +1,11 @@
 package com.eithonx.rejoin
 
 import android.content.Intent
+import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -62,7 +64,7 @@ class SetupActivity : RejoinActivity() {
             ) { current ->
                 Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-                    if (!keyboardVisible) SetupArtwork(current.step)
+                    AnimatedVisibility(!keyboardVisible) { SetupArtwork(current.step) }
                     when (current.step) {
                         SetupFlow.Step.WIFI -> WifiStep()
                         SetupFlow.Step.LOGIN -> {
@@ -130,15 +132,17 @@ class SetupActivity : RejoinActivity() {
                 BodyText("Android requires precise location permission to identify your Wi-Fi.")
                 PageButton("Allow Wi-Fi access") { requestWifiAccess() }
             }
-            !WifiProbe.locationEnabled(this) -> {
+            Build.VERSION.SDK_INT >= 27 && !WifiProbe.locationEnabled(this) -> {
                 BodyText("Turn on Location so Rejoin can identify your Wi-Fi.")
                 PageButton("Open Location settings") {
-                    startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                    safeStartActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS), "Location settings")
                 }
             }
             wifi == null -> {
                 BodyText("Connect to the Wi-Fi you want to save, then come back here.")
-                PageButton("Open Wi-Fi settings") { startActivity(Intent(Settings.ACTION_WIFI_SETTINGS)) }
+                PageButton("Open Wi-Fi settings") {
+                    safeStartActivity(Intent(Settings.ACTION_WIFI_SETTINGS), "Wi-Fi settings")
+                }
             }
             else -> {
                 ListGroup {
@@ -172,7 +176,7 @@ class SetupActivity : RejoinActivity() {
                 PageButton("Manage saved Wi-Fi") { open(NetworksActivity::class.java) }
             }
             health.enabled -> {
-                val issue = health.issue?.takeIf { it.required }
+                val issue = health.issue
                 if (issue != null) {
                     ScreenIntro("Finish background setup")
                     PermissionNotice(issue) { resolveBackgroundIssue(issue) }
