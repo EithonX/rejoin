@@ -133,17 +133,29 @@ class FortinetPortalTest {
     @Test fun extractsOnlyActualLoginFormAndIgnoresComments() {
         val html = """
             <!-- <form method="post" action="/evil"><input name="magic" value="fake"><input name="username"><input name="password"></form> -->
+            <script>var s = '<form method="post" action="/script"><input name="magic" value="bad"><input name="username"><input name="password"></form>';</script>
+            <form method="post" action="/stale"><input name="magic" value=""><input name="username"><input name="password"></form>
             <form method="get" action="/search"><input name="q" value="help"></form>
-            <form method="post" action="/fgtauth">
-                <input type="hidden" name="magic" value="real-token">
-                <input type="text" name="username">
-                <input type="password" name="password">
+            <form method=post action=/fgtauth>
+                <input type=hidden name=magic value=real-token/>
+                <input type=hidden name=url value=http://1.1.1.1/cdn-cgi/trace>
+                <input type="text" name="username"/>
+                <input type="password" name="password"/>
             </form>
         """.trimIndent()
         val parsed = FortinetLoginV2.extractLoginForm(html)
         assertNotNull(parsed)
         assertEquals("/fgtauth", parsed!!.attributes["action"])
+        assertEquals("post", parsed.attributes["method"])
         assertTrue(parsed.hasFreshMagic)
+        assertEquals("real-token", parsed.fields.first { it.first == "magic" }.second)
+        assertEquals("http://1.1.1.1/cdn-cgi/trace", parsed.fields.first { it.first == "url" }.second)
         assertFalse(parsed.fields.any { it.first == "q" })
+    }
+
+    @Test fun chunkedEncodingIgnoresContentLengthPerRfc9112() {
+        val raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 9999\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+        val response = FortinetPortal.readHttpResponse(StallingAfterPayloadStream(raw), 4096)
+        assertEquals(raw, response)
     }
 }

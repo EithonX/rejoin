@@ -48,9 +48,9 @@ internal fun LoginForm(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var consent by rememberSaveable { mutableStateOf(consentGranted) }
-    var usernameError by remember { mutableStateOf<String?>(null) }
-    var passwordError by remember { mutableStateOf<String?>(null) }
-    var saveError by remember { mutableStateOf<String?>(null) }
+    var usernameError by rememberSaveable { mutableStateOf<String?>(null) }
+    var passwordError by rememberSaveable { mutableStateOf<String?>(null) }
+    var saveError by rememberSaveable { mutableStateOf<String?>(null) }
     var showResetPrompt by remember { mutableStateOf(false) }
 
     fun saveNow(resetCorrupt: Boolean = false) {

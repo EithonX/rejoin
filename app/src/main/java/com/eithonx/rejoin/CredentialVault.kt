@@ -2,27 +2,21 @@ package com.eithonx.rejoin
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.GeneralSecurityException
 import java.security.KeyStore
-import java.security.UnrecoverableKeyException
+import java.security.ProviderException
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Local, encrypted multi-login vault. A single default account is sufficient
- * for most users. Router-specific assignment is entirely optional.
- *
- * Migrates the previous working v1 encrypted credential record in place.
- */
 object CredentialVault {
-    data class Credentials(val username: String, val password: String)
+    private data class Credentials(val username: String, val password: String)
     data class SavedLogin(val id: String, val label: String, val username: String)
 
     internal class ResolvedLogin(val id: String, val revision: String, val username: String, val password: String)
@@ -52,15 +46,20 @@ object CredentialVault {
         val ks = KeyStore.getInstance("AndroidKeyStore")
         ks.load(null)
         if (ks.containsAlias(ALIAS)) {
-            try {
-                return (ks.getEntry(ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
+            val existing = try {
+                ks.getKey(ALIAS, null) as? SecretKey
             } catch (e: Exception) {
-                if (create && allowRegenerate &&
-                    (e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException)) {
-                    runCatching { ks.deleteEntry(ALIAS) }
+                if (create && allowRegenerate && (e is GeneralSecurityException || e is ProviderException)) {
+                    null
                 } else {
                     throw e
                 }
+            }
+            if (existing != null) return existing
+            if (create && allowRegenerate) {
+                runCatching { ks.deleteEntry(ALIAS) }
+            } else {
+                return null
             }
         }
         if (!create) return null
@@ -70,10 +69,11 @@ object CredentialVault {
     private fun encrypt(clear: ByteArray, allowRegenerate: Boolean): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         try {
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey(create = true, allowRegenerate = allowRegenerate))
+            val key = secretKey(create = true, allowRegenerate = allowRegenerate)
+                ?: throw GeneralSecurityException("KeyStore key unavailable")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
         } catch (e: Exception) {
-            if (allowRegenerate &&
-                (e is KeyPermanentlyInvalidatedException || e is UnrecoverableKeyException)) {
+            if (allowRegenerate && (e is GeneralSecurityException || e is ProviderException)) {
                 val ks = KeyStore.getInstance("AndroidKeyStore")
                 ks.load(null)
                 runCatching { ks.deleteEntry(ALIAS) }
@@ -210,12 +210,6 @@ object CredentialVault {
     }
 
     @Synchronized
-    fun get(context: Context, id: String): Credentials? =
-        load(context)?.items?.firstOrNull { it.id == id }?.let {
-            Credentials(it.user, it.password)
-        }
-
-    @Synchronized
     internal fun resolve(context: Context, profile: TrustedNetworks.Profile): ResolvedLogin? {
         val state = load(context) ?: return null
         val id = LoginSelection.choose(profile.loginId, state.defaultId,
@@ -255,10 +249,7 @@ object CredentialVault {
     internal fun recordAttempt(context: Context, login: ResolvedLogin, time: Long) {
         val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
         val key = attemptKey(login.id)
-        prefs.edit().putLong(key, time).putString(key + "_revision", login.revision)
-            .putLong("last_attempt", time)
-            .putLong("login_attempts_total", prefs.getLong("login_attempts_total", 0L) + 1L)
-            .apply()
+        prefs.edit().putLong(key, time).putString(key + "_revision", login.revision).apply()
     }
 
     internal fun lastFailedAttempt(context: Context, login: ResolvedLogin): Long {

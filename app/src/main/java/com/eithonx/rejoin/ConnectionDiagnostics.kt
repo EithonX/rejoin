@@ -51,6 +51,9 @@ internal object ConnectionDiagnostics {
             preferences.getString("last_register_error", null)?.let { appendLine("Callback error: $it") }
             appendLine("Background check: $history")
             appendLine("Last background check: ${date(background.lastRun)}")
+            preferences.getString("background_last_result", null)?.takeIf { it.isNotBlank() }?.let {
+                appendLine("Last background result: $it")
+            }
             val nextIdle = preferences.getLong("next_idle_check_at", 0L)
             if (nextIdle > 0L) appendLine("Next idle check: ${date(nextIdle)}")
             if (observation != null) {

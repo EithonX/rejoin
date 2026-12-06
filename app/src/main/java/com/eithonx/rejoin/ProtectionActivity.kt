@@ -109,7 +109,7 @@ class ProtectionActivity : RejoinActivity() {
                 onDismissRequest = dismiss,
                 title = { Text("Allow restricted settings first") },
                 text = {
-                    Text("On Android 13+, sideloaded apps need restricted settings enabled before Notification access can be turned on.\n\nOpen App Info → ⋮ menu → Allow restricted settings, then enable Rejoin in Notification access.")
+                    Text("1) Open Notification access and tap Rejoin once (it will appear as restricted).\n2) Open App Info → ⋮ menu → Allow restricted settings.\n3) Return to Notification access and enable Rejoin.")
                 },
                 dismissButton = {
                     TextButton(onClick = { dismiss(); openAppSettings() }) { Text("App Info") }
@@ -137,8 +137,8 @@ class ProtectionActivity : RejoinActivity() {
                             ActionRow(mode.label, detail) {
                                 val value = if (mode == RecoveryPolicy.Mode.BALANCED) "balanced" else "responsive"
                                 prefs.edit().putString("recovery_mode", value).apply()
-                                if (RecoveryPrefs.enabled(this)) {
-                                    RecoveryScheduler.schedulePeriodic(this)
+                                if (RecoveryPrefs.enabled(this@ProtectionActivity)) {
+                                    RecoveryScheduler.schedulePeriodic(this@ProtectionActivity)
                                     RecoveryScheduler.backgroundExecutor.execute {
                                         RecoveryScheduler.scheduleIdleCheck(applicationContext, force = true)
                                     }

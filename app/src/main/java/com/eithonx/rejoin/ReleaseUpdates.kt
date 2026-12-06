@@ -33,6 +33,12 @@ internal object ReleaseUpdates {
         private set
     var downloading by mutableStateOf(false)
         private set
+    var readyFile by mutableStateOf<File?>(null)
+        private set
+    var readyVersion by mutableStateOf<String?>(null)
+        private set
+    var lastDownloadError by mutableStateOf<DownloadError?>(null)
+        private set
 
     private val main = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -77,9 +83,15 @@ internal object ReleaseUpdates {
                         else -> Check.CURRENT
                     }
                     if (check == Check.CURRENT) {
+                        readyFile = null
+                        readyVersion = null
                         worker.execute {
                             File(app.cacheDir, "updates/$UPDATE_APK").delete()
                         }
+                    } else if (update != null && readyVersion != update.version) {
+                        readyFile = null
+                        readyVersion = null
+                        checkCachedUpdate(app, update)
                     }
                 } else check = if (result.exceptionOrNull() is FeedUnavailable) Check.NO_RELEASE
                     else Check.UNAVAILABLE
@@ -90,20 +102,62 @@ internal object ReleaseUpdates {
         }
     }
 
-    fun download(context: Context, update: ReleaseUpdate, complete: (File?, DownloadError?) -> Unit) {
+    fun clearDownloadError() {
+        lastDownloadError = null
+    }
+
+    fun checkCachedUpdate(context: Context, update: ReleaseUpdate?) {
+        if (update == null || downloading) return
+        val app = context.applicationContext
+        worker.execute {
+            val file = cachedUpdateFile(app, update)
+            main.post {
+                if (!downloading && available?.version == update.version) {
+                    readyFile = file
+                    readyVersion = if (file != null) update.version else null
+                }
+            }
+        }
+    }
+
+    fun verifyReadyAndRun(context: Context, file: File, onVerified: (File?) -> Unit) {
+        val app = context.applicationContext
+        val update = available
+        worker.execute {
+            val verified = if (update != null && file.isFile) cachedUpdateFile(app, update) else null
+            main.post {
+                if (verified == null) {
+                    readyFile = null
+                    readyVersion = null
+                }
+                onVerified(verified)
+            }
+        }
+    }
+
+    fun download(context: Context, update: ReleaseUpdate, onReady: (File) -> Unit = {}) {
         if (downloading || !update.isNewerThan(BuildConfig.VERSION_NAME)) return
         downloading = true
+        readyFile = null
+        readyVersion = null
+        lastDownloadError = null
         val app = context.applicationContext
         worker.execute {
             val result = runCatching { verifiedApk(app, update) }
             main.post {
                 downloading = false
-                complete(result.getOrNull(), when (result.exceptionOrNull()) {
-                    null -> null
-                    is InvalidApk -> DownloadError.VERIFICATION
-                    is IncompatibleApk -> DownloadError.INCOMPATIBLE
-                    else -> DownloadError.NETWORK
-                })
+                val file = result.getOrNull()
+                if (file != null) {
+                    readyFile = file
+                    readyVersion = update.version
+                    onReady(file)
+                } else {
+                    lastDownloadError = when (result.exceptionOrNull()) {
+                        is InvalidApk -> DownloadError.VERIFICATION
+                        is IncompatibleApk -> DownloadError.INCOMPATIBLE
+                        else -> DownloadError.NETWORK
+                    }
+                }
             }
         }
     }
@@ -162,10 +216,24 @@ internal object ReleaseUpdates {
         }
     }
 
+    private fun sha256(file: File): String? = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(8192)
+        file.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }.getOrNull()
+
     internal fun cachedUpdateFile(context: Context, update: ReleaseUpdate?): File? {
         if (update == null) return null
         val apk = File(context.cacheDir, "updates/$UPDATE_APK")
-        if (!apk.isFile) return null
+        if (!apk.isFile || apk.length() != update.size) return null
+        if (sha256(apk) != update.sha256) return null
         return runCatching {
             verifyPackage(context, apk, update)
             apk
@@ -199,9 +267,8 @@ internal object ReleaseUpdates {
                 if (installedSigning.hasMultipleSigners() || archiveSigning.hasMultipleSigners()) {
                     return installedContents == archiveContents
                 }
-                val installedHistory = installedSigning.signingCertificateHistory.orEmpty().toSet() + installedContents
                 val archiveHistory = archiveSigning.signingCertificateHistory.orEmpty().toSet() + archiveContents
-                return (installedHistory intersect archiveHistory).isNotEmpty()
+                return installedContents.all { it in archiveHistory }
             }
             val installedSigs = installedInfo.signatures.orEmpty().toSet()
             val archiveSigs = archiveInfo.signatures.orEmpty().toSet()

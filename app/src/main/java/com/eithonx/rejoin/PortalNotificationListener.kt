@@ -34,6 +34,7 @@ class PortalNotificationListener : NotificationListenerService() {
         val now = SystemClock.elapsedRealtime()
         val prev = lastTriggeredAt.get()
         if (prev > 0L && now - prev < 5_000L) return
+        if (!lastTriggeredAt.compareAndSet(prev, now)) return
 
         RecoveryScheduler.backgroundExecutor.execute {
             try {
@@ -46,14 +47,7 @@ class PortalNotificationListener : NotificationListenerService() {
                 } catch (_: RuntimeException) {
                     SessionEngine.Result("Background check couldn’t finish", RecoveryPolicy.Outcome.FAILED)
                 }
-                if (!result.busy) {
-                    lastTriggeredAt.set(SystemClock.elapsedRealtime())
-                }
-                RecoveryScheduler.finishBackgroundRun(
-                    appCtx,
-                    result,
-                    RecoveryScheduler.WAKE_SOURCE_NOTIFICATION
-                )
+                RecoveryScheduler.finishBackgroundRun(appCtx, result)
             } finally {
                 Thread.interrupted()
             }
@@ -79,6 +73,7 @@ class PortalNotificationListener : NotificationListenerService() {
             "android",
             "com.android.systemui",
             "com.android.networkstack",
+            "com.android.networkstack.inprocess",
             "com.google.android.networkstack",
             "com.android.captiveportallogin",
             "com.google.android.captiveportallogin"
@@ -100,9 +95,7 @@ class PortalNotificationListener : NotificationListenerService() {
             val combined = "${title.orEmpty()} ${text.orEmpty()}".lowercase()
             return combined.contains("sign in") ||
                 combined.contains("log in") ||
-                combined.contains("captive") ||
-                combined.contains("wi-fi") ||
-                combined.contains("wifi")
+                combined.contains("captive")
         }
 
         fun isEnabled(context: Context): Boolean {

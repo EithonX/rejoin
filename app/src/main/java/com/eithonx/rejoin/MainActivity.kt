@@ -159,6 +159,9 @@ class MainActivity : RejoinActivity() {
             outcome == RecoveryPolicy.Outcome.VERIFY_FAILED -> HomeStatus("Sign-in couldn’t be confirmed",
                 "Check the connection again or open the Wi-Fi sign-in page.", ConnectionTone.ATTENTION,
                 "Check connection") { runCheck(wifi) }
+            outcome == RecoveryPolicy.Outcome.VPN_BLOCKED -> HomeStatus("VPN blocking sign-in",
+                "Bypass Rejoin in your VPN app or pause the VPN to sign in.", ConnectionTone.ATTENTION,
+                "Check connection") { runCheck(wifi, repair = true) }
             outcome == RecoveryPolicy.Outcome.FAILED -> HomeStatus("Connection check failed",
                 actionLabel = "Check connection", tone = ConnectionTone.ATTENTION) { runCheck(wifi) }
             state == InternetVerifier.State.PORTAL -> HomeStatus("Sign-in required",
@@ -206,7 +209,7 @@ class MainActivity : RejoinActivity() {
         }
 
     private fun runCheck(wifi: WifiProbe.Snapshot, repair: Boolean = false, automatic: Boolean = false) {
-        if (runningCheck != null || WifiProbe.current(this) != wifi) return
+        if (runningCheck != null) return
         val profile = TrustedNetworks.find(this, wifi) ?: return
         runningCheck = wifi
         signingIn = repair
@@ -225,13 +228,23 @@ class MainActivity : RejoinActivity() {
                             }
                         })
                 } else {
-                    val check = InternetVerifier.check(applicationContext, wifi.network)
+                    val check = InternetVerifier.check(applicationContext, wifi)
                     if (WifiProbe.current(applicationContext, wifi.network) == wifi) {
+                        val vpnActive = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+                            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+                        val validated = connectivity.getNetworkCapabilities(wifi.network)
+                            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                        val (obsState, obsOutcome) = when {
+                            check.state == InternetVerifier.State.UNKNOWN && check.socketBlocked && vpnActive && validated ->
+                                InternetVerifier.State.ONLINE to RecoveryPolicy.Outcome.HEALTHY
+                            check.state == InternetVerifier.State.UNKNOWN && check.socketBlocked && vpnActive ->
+                                InternetVerifier.State.UNKNOWN to RecoveryPolicy.Outcome.VPN_BLOCKED
+                            else -> check.state to ConnectionObservation.outcomeFor(check.state)
+                        }
                         val editor = prefs.edit()
-                        ConnectionObservation(check.state, ConnectionObservation.outcomeFor(check.state))
-                            .write(editor, profile.id, wifi, check.details)
+                        ConnectionObservation(obsState, obsOutcome).write(editor, profile.id, wifi)
                         editor.apply()
-                        if (check.state == InternetVerifier.State.ONLINE) {
+                        if (obsState == InternetVerifier.State.ONLINE) {
                             NetworkStatusHint.requestAfterVerifiedOnline(applicationContext, wifi)
                         }
                     }
@@ -240,7 +253,7 @@ class MainActivity : RejoinActivity() {
                 if (WifiProbe.current(applicationContext, wifi.network) == wifi) {
                     val editor = prefs.edit()
                     ConnectionObservation(InternetVerifier.State.UNKNOWN, RecoveryPolicy.Outcome.FAILED)
-                        .write(editor, profile.id, wifi, "Connection check failed")
+                        .write(editor, profile.id, wifi)
                     editor.apply()
                 }
             } finally {
@@ -387,12 +400,20 @@ class MainActivity : RejoinActivity() {
         render()
         if (recheckAfterWifiSettings) {
             recheckAfterWifiSettings = false
-            WifiProbe.current(this)?.let {
-                lastForegroundWifi = it
-                runCheck(it)
+            WifiProbe.currentAsync(this) { snap ->
+                if (!isDestroyed && snap != null) {
+                    lastForegroundWifi = snap
+                    runCheck(snap)
+                }
             }
         }
         scheduleForegroundCheck()
+        WifiProbe.refreshAsync(this) {
+            if (!isDestroyed) {
+                render()
+                scheduleForegroundCheck()
+            }
+        }
         ReleaseUpdates.refresh(this)
     }
 
@@ -417,11 +438,17 @@ class MainActivity : RejoinActivity() {
     override fun onWifiPermissionResult() {
         render()
         scheduleForegroundCheck()
+        WifiProbe.refreshAsync(this) {
+            if (!isDestroyed) {
+                render()
+                scheduleForegroundCheck()
+            }
+        }
     }
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
-        executor.shutdownNow()
+        if (isChangingConfigurations) executor.shutdown() else executor.shutdownNow()
         super.onDestroy()
     }
 

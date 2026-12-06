@@ -149,16 +149,19 @@ class SetupActivity : RejoinActivity() {
                     Text(wifi.ssid, Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium)
                 }
                 PageButton("Save this Wi-Fi") {
-                    when {
-                        WifiProbe.current(this) != wifi -> {
-                            revisionChanged()
-                            notice("Wi-Fi changed", "Check the network name before saving.")
-                        }
-                        TrustedNetworks.saveCurrent(this, wifi) == null ->
-                            notice("Couldn’t save Wi-Fi", "Try again or remove an unused network.")
-                        else -> {
-                            ActivityHistory.record(this, "Wi-Fi saved")
-                            revisionChanged()
+                    WifiProbe.currentAsync(this) { current ->
+                        if (isDestroyed || isFinishing) return@currentAsync
+                        when {
+                            current != wifi -> {
+                                revisionChanged()
+                                notice("Wi-Fi changed", "Check the network name before saving.")
+                            }
+                            TrustedNetworks.saveCurrent(this, wifi) == null ->
+                                notice("Couldn’t save Wi-Fi", "Try again or remove an unused network.")
+                            else -> {
+                                ActivityHistory.record(this, "Wi-Fi saved")
+                                revisionChanged()
+                            }
                         }
                     }
                 }
@@ -213,10 +216,12 @@ class SetupActivity : RejoinActivity() {
     override fun onResume() {
         super.onResume()
         revisionChanged()
+        WifiProbe.refreshAsync(this) { if (!isDestroyed && !isFinishing) revisionChanged() }
     }
 
     override fun onWifiPermissionResult() {
         revisionChanged()
+        WifiProbe.refreshAsync(this) { if (!isDestroyed && !isFinishing) revisionChanged() }
     }
 
 }

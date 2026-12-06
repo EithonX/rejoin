@@ -96,8 +96,8 @@ class LoginsActivity : RejoinActivity() {
                             HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                             ActionRow("Make default") {
                                 dismiss()
-                                if (CredentialVault.setDefault(this, account.id)) {
-                                    ActivityHistory.record(this, "Default login updated")
+                                if (CredentialVault.setDefault(this@LoginsActivity, account.id)) {
+                                    ActivityHistory.record(this@LoginsActivity, "Default login updated")
                                     revision++
                                 } else notice("Couldn’t change the default login", "Try again.")
                             }

@@ -1,11 +1,14 @@
 package com.eithonx.rejoin
 
+import android.system.ErrnoException
+import android.system.OsConstants
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
-import java.net.Socket
 import java.net.URI
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 
 internal object FortinetPortal {
     const val HOST = "172.16.2.1"
@@ -30,30 +33,33 @@ internal object FortinetPortal {
     private val statusCodeRegex = Regex("""^HTTP/\d(?:\.\d)?\s+(\d{3})""")
     private val locationHeaderRegex = Regex("""(?im)^Location:\s*[^\r\n]+""")
 
-    private val socketLock = Any()
-    private var activeSocket: Socket? = null
+    private val activeConnections = ConcurrentHashMap<Thread, Closeable>()
 
-    fun registerActiveSocket(socket: Socket) {
-        synchronized(socketLock) { activeSocket = socket }
+    fun registerActiveConnection(closeable: Closeable) {
+        activeConnections[Thread.currentThread()] = closeable
     }
 
-    fun unregisterActiveSocket(socket: Socket) {
-        synchronized(socketLock) {
-            if (activeSocket === socket) activeSocket = null
-        }
+    fun unregisterActiveConnection(closeable: Closeable) {
+        activeConnections.remove(Thread.currentThread(), closeable)
     }
 
-    fun closeActiveSocket() {
-        val target = synchronized(socketLock) {
-            val s = activeSocket
-            activeSocket = null
-            s
-        }
+    fun closeActiveConnection(thread: Thread) {
+        val target = activeConnections.remove(thread)
         try { target?.close() } catch (_: Exception) {}
     }
 
+    fun isSocketPermissionDenied(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.take(8).any { cause ->
+            cause.message?.contains("EPERM", ignoreCase = true) == true ||
+                runCatching {
+                    (cause as? ErrnoException)?.errno == OsConstants.EPERM
+                }.getOrDefault(false)
+        }
+
+    fun stripHiddenBlocks(html: String): String = html.replace(hiddenBlocks, " ")
+
     fun rejectsCredentials(html: String): Boolean {
-        val text = html.replace(hiddenBlocks, " ").replace(htmlTags, " ")
+        val text = stripHiddenBlocks(html).replace(htmlTags, " ")
             .replace("&nbsp;", " ").replace(whitespace, " ")
         return rejectionMessages.any { text.contains(it, ignoreCase = true) }
     }
@@ -81,6 +87,23 @@ internal object FortinetPortal {
     }
 
     fun isChunkedTransfer(headers: String): Boolean = chunkedHeaderRegex.containsMatchIn(headers)
+
+    fun unchunk(raw: String): String? {
+        val output = StringBuilder()
+        var pos = 0
+        repeat(1024) {
+            val eol = raw.indexOf("\r\n", pos)
+            if (eol < 0) return null
+            val size = raw.substring(pos, eol).substringBefore(';').trim()
+                .toIntOrNull(16) ?: return null
+            if (size == 0) return output.toString()
+            pos = eol + 2
+            if (size < 0 || size > 65536 || pos + size + 2 > raw.length) return null
+            output.append(raw, pos, pos + size)
+            pos += size + 2
+        }
+        return null
+    }
 
     private fun findHeaderEnd(bytes: ByteArray, startFrom: Int): Int {
         val limit = bytes.size - 3
@@ -126,7 +149,13 @@ internal object FortinetPortal {
         var isRedirect = false
         var hasLocation = false
         var scannedTo = 0
+        var timedOut = false
+        val deadlineNs = System.nanoTime() + 10_000_000_000L
         while (out.size() < maxBytes) {
+            if (System.nanoTime() > deadlineNs) {
+                timedOut = true
+                break
+            }
             val n = try {
                 input.read(buf, 0, minOf(buf.size, maxBytes - out.size()))
             } catch (_: IOException) {
@@ -142,8 +171,9 @@ internal object FortinetPortal {
                 if (cut >= 0) {
                     headerEnd = cut
                     val headers = String(bytes, 0, cut, StandardCharsets.ISO_8859_1)
-                    contentLength = contentLengthRegex.find(headers)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
                     isChunked = isChunkedTransfer(headers)
+                    contentLength = if (isChunked) -1
+                        else contentLengthRegex.find(headers)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: -1
                     val code = statusCodeRegex.find(headers)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                     isRedirect = code in 300..399
                     hasLocation = locationHeaderRegex.containsMatchIn(headers)
@@ -157,7 +187,7 @@ internal object FortinetPortal {
                 if (isChunked && endsWithChunkTerminator(bytes, bodyStart)) break
             }
         }
-        return if (out.size() == 0) null else out.toString(StandardCharsets.ISO_8859_1.name())
+        return if (timedOut || out.size() == 0) null else out.toString(StandardCharsets.ISO_8859_1.name())
     }
 
     fun isSecureRedirect(location: String?): Boolean {

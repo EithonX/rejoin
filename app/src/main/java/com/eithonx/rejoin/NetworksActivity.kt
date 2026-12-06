@@ -20,6 +20,7 @@ class NetworksActivity : RejoinActivity() {
     override fun onResume() {
         super.onResume()
         revision++
+        WifiProbe.refreshAsync(this) { if (!isDestroyed && !isFinishing) revision++ }
     }
 
     @Composable
@@ -65,22 +66,26 @@ class NetworksActivity : RejoinActivity() {
     private fun confirmSave(wifi: WifiProbe.Snapshot) {
         confirm("Save ${wifi.ssid}?", "Rejoin can use your login on this specific access point.",
             "Save Wi-Fi", "Cancel") {
-            when {
-                WifiProbe.current(this) != wifi ->
-                    notice("Wi-Fi changed", "Check the network name before saving.")
-                TrustedNetworks.saveCurrent(this, wifi) == null ->
-                    notice("Couldn’t save Wi-Fi", "Try again or remove an unused network.")
-                else -> {
-                    ActivityHistory.record(this, "Wi-Fi saved")
-                    Toast.makeText(this, "Wi-Fi saved", Toast.LENGTH_SHORT).show()
+            WifiProbe.currentAsync(this) { current ->
+                if (isDestroyed || isFinishing) return@currentAsync
+                when {
+                    current != wifi ->
+                        notice("Wi-Fi changed", "Check the network name before saving.")
+                    TrustedNetworks.saveCurrent(this, wifi) == null ->
+                        notice("Couldn’t save Wi-Fi", "Try again or remove an unused network.")
+                    else -> {
+                        ActivityHistory.record(this, "Wi-Fi saved")
+                        Toast.makeText(this, "Wi-Fi saved", Toast.LENGTH_SHORT).show()
+                    }
                 }
+                revision++
             }
-            revision++
         }
     }
 
     override fun onWifiPermissionResult() {
         revision++
+        WifiProbe.refreshAsync(this) { if (!isDestroyed && !isFinishing) revision++ }
     }
 
 }

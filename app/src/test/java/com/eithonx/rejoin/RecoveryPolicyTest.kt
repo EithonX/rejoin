@@ -31,6 +31,7 @@ class RecoveryPolicyTest {
         assertFalse(RecoveryPolicy.Outcome.PORTAL.stopsAutomaticSubmission)
         assertFalse(RecoveryPolicy.Outcome.COOLDOWN.stopsAutomaticSubmission)
         assertFalse(RecoveryPolicy.Outcome.FAILED.stopsAutomaticSubmission)
+        assertFalse(RecoveryPolicy.Outcome.VPN_BLOCKED.stopsAutomaticSubmission)
     }
 
     @Test fun failureCooldownStartsShortAndBacksOffWithStreak() {

@@ -6,7 +6,7 @@ import android.content.Context
 object RecoveryPolicy {
     enum class Mode { BALANCED, RESPONSIVE }
     enum class Outcome {
-        HEALTHY, RECOVERED, PORTAL, UNKNOWN, FAILED, REJECTED, COOLDOWN,
+        HEALTHY, RECOVERED, PORTAL, UNKNOWN, FAILED, REJECTED, COOLDOWN, VPN_BLOCKED,
         SECURE_PORTAL, CERTIFICATE_ERROR, UNSUPPORTED_PORTAL, PORTAL_FORM_FAILED, VERIFY_FAILED;
 
         val stopsAutomaticSubmission: Boolean
@@ -59,7 +59,7 @@ object RecoveryPrefs {
             prefs.edit().putBoolean("auto_enabled", wasEnabled).commit()
             return false
         }
-        RecoveryScheduler.registerWifiEvents(appCtx)
+        RecoveryScheduler.registerWifiEvents(appCtx, force = true)
         RecoveryScheduler.backgroundExecutor.execute {
             RecoveryScheduler.scheduleEvent(appCtx, 15_000L)
             RecoveryScheduler.scheduleIdleCheck(appCtx, force = false)

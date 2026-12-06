@@ -145,7 +145,7 @@ class DiagnosticsActivity : RejoinActivity() {
     }
 
     override fun onDestroy() {
-        worker.shutdownNow()
+        if (isChangingConfigurations) worker.shutdown() else worker.shutdownNow()
         super.onDestroy()
     }
 }

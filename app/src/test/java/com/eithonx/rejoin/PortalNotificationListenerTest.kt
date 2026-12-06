@@ -24,6 +24,24 @@ class PortalNotificationListenerTest {
                 text = null
             )
         )
+        assertTrue(
+            PortalNotificationListener.isPortalNotification(
+                packageName = "com.android.networkstack.inprocess",
+                channelId = null,
+                tag = null,
+                title = null,
+                text = null
+            )
+        )
+        assertTrue(
+            PortalNotificationListener.isPortalNotification(
+                packageName = "com.google.android.captiveportallogin",
+                channelId = null,
+                tag = null,
+                title = null,
+                text = null
+            )
+        )
     }
 
     @Test fun matchesAndroidSystemOnlyWhenNetworkOrPortalRelated() {
@@ -85,6 +103,15 @@ class PortalNotificationListenerTest {
                 tag = "screenshot",
                 title = "Screenshot saved",
                 text = "Tap to view"
+            )
+        )
+        assertFalse(
+            PortalNotificationListener.isPortalNotification(
+                packageName = "android",
+                channelId = "SYSTEM",
+                tag = "wifi_calling",
+                title = "Wi-Fi calling ready",
+                text = "Connected over Wi-Fi"
             )
         )
     }

@@ -170,11 +170,14 @@ abstract class RejoinActivity : ComponentActivity() {
     }
 
     protected fun openSignInPage() {
-        if (!LiveSessionTest.selectedWifiMatches(this)) {
-            notice("Connect to saved Wi-Fi", "Join a saved network before opening its sign-in page.")
-            return
+        WifiProbe.currentAsync(this) { snapshot ->
+            if (isDestroyed || isFinishing) return@currentAsync
+            if (snapshot == null || TrustedNetworks.find(this, snapshot) == null) {
+                notice("Connect to saved Wi-Fi", "Join a saved network before opening its sign-in page.")
+                return@currentAsync
+            }
+            openLink("http://${FortinetPortal.HOST}:${FortinetPortal.PORT}/login?", "Sign-in page")
         }
-        openLink("http://${FortinetPortal.HOST}:${FortinetPortal.PORT}/login?", "Sign-in page")
     }
 
     protected fun openLink(url: String, title: String) {

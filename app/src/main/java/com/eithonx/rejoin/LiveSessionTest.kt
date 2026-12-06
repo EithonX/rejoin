@@ -12,11 +12,6 @@ import java.nio.charset.StandardCharsets
  * Never handles account credentials or authentication tokens.
  */
 object LiveSessionTest {
-    fun selectedWifiMatches(context: Context): Boolean {
-        val snapshot = WifiProbe.current(context) ?: return false
-        return TrustedNetworks.find(context, snapshot) != null
-    }
-
     fun logout(context: Context): String {
         val snapshot = WifiProbe.current(context)
             ?: return "Wi-Fi unavailable. No logout request sent."

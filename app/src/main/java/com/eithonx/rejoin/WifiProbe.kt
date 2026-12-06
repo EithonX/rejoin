@@ -11,19 +11,24 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 object WifiProbe {
     data class Snapshot(val network: Network, val ssid: String, val bssid: String)
-    private data class CachedSnapshot(val handle: Long, val snapshot: Snapshot, val atMs: Long)
+    private data class CachedSnapshot(val snapshot: Snapshot, val atMs: Long)
 
     private const val CACHE_TTL_MS = 1_500L
     private val cacheLock = Any()
-    private var cached: CachedSnapshot? = null
+    private val cached = HashMap<Long, CachedSnapshot>()
+    private val probeExecutor: ExecutorService = Executors.newSingleThreadExecutor()
 
     private fun isNonVpnWifi(caps: NetworkCapabilities?): Boolean =
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
@@ -33,58 +38,97 @@ object WifiProbe {
         if (!isNonVpnWifi(caps)) return
         val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) caps.transportInfo as? WifiInfo else null
         val snap = snapshotFrom(network, info) ?: return
-        synchronized(cacheLock) {
-            cached = CachedSnapshot(network.networkHandle, snap, SystemClock.elapsedRealtime())
-        }
+        storeCache(snap)
     }
 
     internal fun invalidateCache(network: Network? = null) {
         synchronized(cacheLock) {
-            val current = cached ?: return
-            if (network == null || current.handle == network.networkHandle) {
-                cached = null
-            }
+            if (network == null) cached.clear()
+            else cached.remove(network.networkHandle)
         }
     }
 
-    private fun cachedSnapshot(cm: ConnectivityManager, requiredNetwork: Network?): Snapshot? {
-        val entry = synchronized(cacheLock) { cached } ?: return null
-        val age = SystemClock.elapsedRealtime() - entry.atMs
-        if (age !in 0L..CACHE_TTL_MS) {
-            synchronized(cacheLock) {
-                if (cached === entry) cached = null
-            }
-            return null
+    private fun cachedSnapshot(
+        cm: ConnectivityManager,
+        requiredNetwork: Network?,
+        wifiNetworks: List<Network>,
+        trustedProfiles: List<TrustedNetworks.Profile>
+    ): Snapshot? {
+        val now = SystemClock.elapsedRealtime()
+        val entries = synchronized(cacheLock) {
+            cached.entries.map { it.key to it.value }
         }
-        if (requiredNetwork != null && entry.handle != requiredNetwork.networkHandle) return null
-        val caps = cm.getNetworkCapabilities(entry.snapshot.network)
-        if (!isNonVpnWifi(caps)) {
-            synchronized(cacheLock) {
-                if (cached === entry) cached = null
+        val stale = ArrayList<Pair<Long, CachedSnapshot>>()
+        val validEntries = ArrayList<Snapshot>()
+        for ((handle, entry) in entries) {
+            val age = now - entry.atMs
+            if (age !in 0L..CACHE_TTL_MS || !isNonVpnWifi(cm.getNetworkCapabilities(entry.snapshot.network))) {
+                stale.add(handle to entry)
+            } else if (requiredNetwork != null) {
+                if (handle == requiredNetwork.networkHandle) validEntries.add(entry.snapshot)
+            } else if (entry.snapshot.network in wifiNetworks) {
+                validEntries.add(entry.snapshot)
             }
-            return null
         }
-        return entry.snapshot
+        if (stale.isNotEmpty()) {
+            synchronized(cacheLock) {
+                for ((handle, entry) in stale) {
+                    if (cached[handle] === entry) cached.remove(handle)
+                }
+            }
+        }
+        if (requiredNetwork != null) return validEntries.firstOrNull()
+        val trusted = validEntries.firstOrNull { snap ->
+            trustedProfiles.any { TrustedNetworks.matches(it, snap.ssid, snap.bssid) }
+        }
+        if (trusted != null) return trusted
+        return if (validEntries.size == wifiNetworks.size) validEntries.firstOrNull() else null
     }
 
     private fun storeCache(snapshot: Snapshot): Snapshot {
         synchronized(cacheLock) {
-            cached = CachedSnapshot(snapshot.network.networkHandle, snapshot, SystemClock.elapsedRealtime())
+            cached[snapshot.network.networkHandle] = CachedSnapshot(snapshot, SystemClock.elapsedRealtime())
         }
         return snapshot
     }
 
+    internal fun refreshAsync(context: Context, onReady: () -> Unit) {
+        currentAsync(context) { snap ->
+            if (snap != null) onReady()
+        }
+    }
+
+    internal fun currentAsync(
+        context: Context,
+        requiredNetwork: Network? = null,
+        onResult: (Snapshot?) -> Unit
+    ) {
+        val appCtx = context.applicationContext
+        val main = Handler(Looper.getMainLooper())
+        probeExecutor.execute {
+            val snapshot = current(appCtx, requiredNetwork, allowBlocking = true)
+            main.post { onResult(snapshot) }
+        }
+    }
+
     @Suppress("DEPRECATION")
-    fun current(context: Context, requiredNetwork: Network? = null): Snapshot? {
+    fun current(
+        context: Context,
+        requiredNetwork: Network? = null,
+        bypassCache: Boolean = false,
+        allowBlocking: Boolean = Looper.myLooper() != Looper.getMainLooper()
+    ): Snapshot? {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
             != PackageManager.PERMISSION_GRANTED) return null
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        cachedSnapshot(cm, requiredNetwork)?.let { return it }
         val candidates = if (requiredNetwork != null) listOf(requiredNetwork)
             else cm.allNetworks.toList()
         val wifiNetworks = candidates.filter { n -> isNonVpnWifi(cm.getNetworkCapabilities(n)) }
         if (wifiNetworks.isEmpty()) return null
         val trustedProfiles = TrustedNetworks.all(context)
+        if (!bypassCache) {
+            cachedSnapshot(cm, requiredNetwork, wifiNetworks, trustedProfiles)?.let { return it }
+        }
         var fallback: Snapshot? = null
         for (network in wifiNetworks) {
             val cap = cm.getNetworkCapabilities(network)
@@ -92,14 +136,15 @@ object WifiProbe {
                 cap?.transportInfo as? WifiInfo else null
             val snap = snapshotFrom(network, modern)
             if (snap != null) {
+                storeCache(snap)
                 if (trustedProfiles.any { TrustedNetworks.matches(it, snap.ssid, snap.bssid) }) {
-                    return storeCache(snap)
+                    return snap
                 }
                 fallback = fallback ?: snap
             }
         }
-        if (fallback != null) return storeCache(fallback)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (fallback != null) return fallback
+        if (allowBlocking && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             fetchWifiInfoModern(context, cm, requiredNetwork, wifiNetworks, trustedProfiles)?.let {
                 return storeCache(it)
             }
@@ -185,10 +230,12 @@ object WifiProbe {
         }
     }
 
-    fun locationEnabled(ctx: Context): Boolean {
+    fun locationEnabled(ctx: Context): Boolean = try {
         val location = ctx.getSystemService(LocationManager::class.java)
-        return if (Build.VERSION.SDK_INT >= 28) location.isLocationEnabled
+        if (Build.VERSION.SDK_INT >= 28) location.isLocationEnabled
         else location.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
             location.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+    } catch (_: Exception) {
+        false
     }
 }

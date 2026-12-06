@@ -3,6 +3,8 @@ package com.eithonx.rejoin
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -21,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.unit.dp
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PermissionNotice(
     issue: BackgroundHealth.Issue,
@@ -42,7 +45,7 @@ internal fun PermissionNotice(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(issue.title, style = MaterialTheme.typography.titleSmall)
                 Text(issue.detail, style = MaterialTheme.typography.bodyMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = onAction) { Text(issue.action, color = ink) }
                     if (onDismiss != null) {
                         TextButton(onClick = onDismiss) { Text("Dismiss", color = ink) }
