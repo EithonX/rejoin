@@ -126,6 +126,7 @@ class FortinetPortalTest {
         assertEquals("/login?", FortinetPortal.requestPath("/login?", fromGateway = true))
         assertNull(FortinetPortal.requestPath("/login?a=1 b=2", fromGateway = true))
         assertNull(FortinetPortal.requestPath("/login?a=1\n", fromGateway = true))
+        assertNull(FortinetPortal.requestPath("/login?a=1\nb=2", fromGateway = true))
         assertTrue(FortinetPortal.isChunkedTransfer("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked"))
         assertFalse(FortinetPortal.isChunkedTransfer("HTTP/1.1 200 OK\r\nContent-Length: 10"))
     }
