@@ -6,21 +6,17 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Local, encrypted multi-login vault. A single default account is sufficient
- * for most users. Router-specific assignment is entirely optional.
- *
- * Migrates the previous working v1 encrypted credential record in place.
- */
 object CredentialVault {
-    data class Credentials(val username: String, val password: String)
+    private data class Credentials(val username: String, val password: String)
     data class SavedLogin(val id: String, val label: String, val username: String)
 
     internal class ResolvedLogin(val id: String, val revision: String, val username: String, val password: String)
@@ -36,25 +32,56 @@ object CredentialVault {
     private const val KEY = "encrypted_accounts_v2"
     private const val MAX_ACCOUNTS = 16
 
-    private fun secretKey(create: Boolean): SecretKey? {
-        val ks = KeyStore.getInstance("AndroidKeyStore")
-        ks.load(null)
-        if (!ks.containsAlias(ALIAS)) {
-            if (!create) return null
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            generator.init(KeyGenParameterSpec.Builder(ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256).build())
-            generator.generateKey()
-        }
-        return (ks.getEntry(ALIAS, null) as KeyStore.SecretKeyEntry).secretKey
+    private fun generateSecretKey(): SecretKey {
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        generator.init(KeyGenParameterSpec.Builder(ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256).build())
+        return generator.generateKey()
     }
 
-    private fun encrypt(clear: ByteArray): String {
+    private fun secretKey(create: Boolean, allowRegenerate: Boolean = false): SecretKey? {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+        ks.load(null)
+        if (ks.containsAlias(ALIAS)) {
+            val existing = try {
+                ks.getKey(ALIAS, null) as? SecretKey
+            } catch (e: Exception) {
+                if (create && allowRegenerate && (e is GeneralSecurityException || e is ProviderException)) {
+                    null
+                } else {
+                    throw e
+                }
+            }
+            if (existing != null) return existing
+            if (create && allowRegenerate) {
+                runCatching { ks.deleteEntry(ALIAS) }
+            } else {
+                return null
+            }
+        }
+        if (!create) return null
+        return generateSecretKey()
+    }
+
+    private fun encrypt(clear: ByteArray, allowRegenerate: Boolean): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey(true))
+        try {
+            val key = secretKey(create = true, allowRegenerate = allowRegenerate)
+                ?: throw GeneralSecurityException("KeyStore key unavailable")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+        } catch (e: Exception) {
+            if (allowRegenerate && (e is GeneralSecurityException || e is ProviderException)) {
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                runCatching { ks.deleteEntry(ALIAS) }
+                cipher.init(Cipher.ENCRYPT_MODE, generateSecretKey())
+            } else {
+                throw e
+            }
+        }
         val packed = cipher.iv + cipher.doFinal(clear)
         return Base64.encodeToString(packed, Base64.NO_WRAP)
     }
@@ -98,11 +125,12 @@ object CredentialVault {
                 .put("user", a.user).put("password", a.password).put("revision", a.revision))
         }
         json.put("accounts", accounts)
+        val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val isFreshVault = prefs.getString(KEY, null) == null && prefs.getString(LEGACY, null) == null
         val clear = json.toString().toByteArray(Charsets.UTF_8)
-        val packed = try { encrypt(clear) } catch (_: Exception) { return false }
+        val packed = try { encrypt(clear, allowRegenerate = isFreshVault) } catch (_: Exception) { return false }
         finally { clear.fill(0) }
-        return context.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-            .putString(KEY, packed).commit()
+        return prefs.edit().putString(KEY, packed).commit()
     }
 
     private fun load(context: Context): Vault? {
@@ -172,16 +200,14 @@ object CredentialVault {
         val next = items.firstOrNull { it.id == state.defaultId }?.id ?: items.firstOrNull()?.id
         if (!store(context, Vault(next, items))) return false
         context.getSharedPreferences("profile", Context.MODE_PRIVATE).edit()
-            .remove(rejectionKey(id)).remove(attemptKey(id)).remove(attemptKey(id) + "_revision").apply()
+            .remove(rejectionKey(id))
+            .remove(attemptKey(id)).remove(attemptKey(id) + "_revision")
+            .remove(failedAttemptKey(id)).remove(failedAttemptKey(id) + "_revision")
+            .remove(failedAttemptKey(id) + "_streak")
+            .apply()
         TrustedNetworks.unassignDeletedLogin(context, id)
         return true
     }
-
-    @Synchronized
-    fun get(context: Context, id: String): Credentials? =
-        load(context)?.items?.firstOrNull { it.id == id }?.let {
-            Credentials(it.user, it.password)
-        }
 
     @Synchronized
     internal fun resolve(context: Context, profile: TrustedNetworks.Profile): ResolvedLogin? {
@@ -197,6 +223,7 @@ object CredentialVault {
 
     private fun rejectionKey(id: String) = "login_rejection_$id"
     private fun attemptKey(id: String) = "login_attempt_$id"
+    private fun failedAttemptKey(id: String) = "login_failed_attempt_$id"
 
     internal fun wasRejected(context: Context, login: ResolvedLogin): Boolean =
         context.getSharedPreferences("profile", Context.MODE_PRIVATE)
@@ -222,24 +249,70 @@ object CredentialVault {
     internal fun recordAttempt(context: Context, login: ResolvedLogin, time: Long) {
         val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
         val key = attemptKey(login.id)
-        prefs.edit().putLong(key, time).putString(key + "_revision", login.revision)
-            .putLong("last_attempt", time)
-            .putLong("login_attempts_total", prefs.getLong("login_attempts_total", 0L) + 1L)
+        prefs.edit().putLong(key, time).putString(key + "_revision", login.revision).apply()
+    }
+
+    internal fun lastFailedAttempt(context: Context, login: ResolvedLogin): Long {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        return if (prefs.getString(key + "_revision", null) == login.revision) prefs.getLong(key, 0L)
+            else 0L
+    }
+
+    internal fun failureStreak(context: Context, login: ResolvedLogin): Int {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        return if (prefs.getString(key + "_revision", null) == login.revision) prefs.getInt(key + "_streak", 0)
+            else 0
+    }
+
+    internal fun recordFailedAttempt(context: Context, login: ResolvedLogin, time: Long) {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        val previousStreak = if (prefs.getString(key + "_revision", null) == login.revision)
+            prefs.getInt(key + "_streak", 0) else 0
+        prefs.edit()
+            .putLong(key, time)
+            .putString(key + "_revision", login.revision)
+            .putInt(key + "_streak", previousStreak + 1)
+            .putBoolean("has_failure_cooldown", true)
             .apply()
     }
+
+    internal fun clearFailedAttempt(context: Context, login: ResolvedLogin) {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        val hasRemaining = prefs.all.keys.any { k ->
+            k.startsWith("login_failed_attempt_") &&
+                !k.endsWith("_revision") && !k.endsWith("_streak") && k != key
+        }
+        prefs.edit()
+            .remove(key)
+            .remove(key + "_revision")
+            .remove(key + "_streak")
+            .putBoolean("has_failure_cooldown", hasRemaining)
+            .apply()
+    }
+
+    internal fun hasPendingFailureCooldown(context: Context): Boolean =
+        context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+            .getBoolean("has_failure_cooldown", false)
 
     fun hasLoginFor(context: Context, profile: TrustedNetworks.Profile): Boolean =
         resolve(context, profile) != null
 
-    // Small compatibility surface for older beta code.
     @Synchronized
-    fun save(context: Context, username: String, password: String): Boolean =
-        upsert(context, defaultId(context), "Wi-Fi login", username, password)
+    fun isCorrupted(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        val hasStored = prefs.getString(KEY, null) != null || prefs.getString(LEGACY, null) != null
+        return hasStored && load(context) == null
+    }
 
     @Synchronized
-    fun read(context: Context): Credentials? {
-        val selected = defaultId(context) ?: return null
-        return get(context, selected)
+    fun resetCorrupted(context: Context): Boolean {
+        if (!isCorrupted(context)) return false
+        clear(context)
+        return true
     }
 
     @Synchronized

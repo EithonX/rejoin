@@ -8,12 +8,14 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.CheckCircle
@@ -45,6 +47,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 internal enum class ConnectionTone { NEUTRAL, ONLINE, ATTENTION, ERROR, WORKING }
 
@@ -76,7 +79,8 @@ internal fun HomeScreen(
     onAutomation: () -> Unit,
     onActivity: () -> Unit,
     onIssue: (BackgroundHealth.Issue) -> Unit,
-    onUpdate: () -> Unit
+    onUpdate: () -> Unit,
+    onDismissIssue: (() -> Unit)? = null
 ) {
     RejoinPage("Rejoin", wordmark = true, actions = {
         IconButton(onClick = onSettings) {
@@ -85,7 +89,12 @@ internal fun HomeScreen(
     }) {
         ConnectionCard(ui.status, ui.network)
         if (updateVersion != null) UpdateBanner(updateVersion, onUpdate)
-        ui.issue?.let { PermissionNotice(it) { onIssue(it) } }
+        ui.issue?.let { issue ->
+            PermissionNotice(
+                issue,
+                onDismiss = if (!issue.required) onDismissIssue else null
+            ) { onIssue(issue) }
+        }
         SectionLabel("Connection")
         ListGroup {
             ActionRow("Auto sign-in", ui.automation, R.drawable.ic_shield, onAutomation)
@@ -129,44 +138,51 @@ private fun ConnectionCard(status: HomeStatus, network: String?) {
         shape = MaterialTheme.shapes.extraLarge
     ) {
         Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-                    if (status.tone == ConnectionTone.ONLINE) {
-                        Row(verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            Icon(Icons.Filled.CheckCircle, null, Modifier.size(15.dp), tint = Color(0xFFD8EBFA))
-                            Text("INTERNET AVAILABLE", style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFFD8EBFA))
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val showArtwork = maxWidth >= 300.dp && LocalDensity.current.fontScale < 1.25f
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        if (status.tone == ConnectionTone.ONLINE) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Icon(Icons.Filled.CheckCircle, null, Modifier.size(15.dp), tint = Color(0xFFD8EBFA))
+                                Text("INTERNET AVAILABLE", style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFD8EBFA))
+                            }
+                        } else Text("WI-FI STATUS", style = MaterialTheme.typography.labelSmall, color = relayMuted)
+                        Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
+                            AnimatedContent(
+                                targetState = status.title,
+                                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(100)) },
+                                label = "Connection status"
+                            ) { title ->
+                                val titleStyle = if (title.length > 12) {
+                                    MaterialTheme.typography.headlineMedium.copy(fontSize = 27.sp, lineHeight = 32.sp)
+                                } else {
+                                    MaterialTheme.typography.headlineLarge.copy(fontSize = 32.sp, lineHeight = 37.sp)
+                                }
+                                Text(title, Modifier.semantics { heading() }, style = titleStyle)
+                            }
                         }
-                    } else Text("WI-FI STATUS", style = MaterialTheme.typography.labelSmall, color = relayMuted)
-                    Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-                        AnimatedContent(
-                            targetState = status.title,
-                            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(100)) },
-                            label = "Connection status"
-                        ) { title ->
-                            Text(title, Modifier.semantics { heading() },
-                                style = MaterialTheme.typography.headlineLarge)
+                        if (network != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(painterResource(R.drawable.ic_wifi), null,
+                                    modifier = Modifier.size(16.dp), tint = relayMuted)
+                                Text(network, style = MaterialTheme.typography.bodyMedium, color = relayMuted)
+                            }
                         }
                     }
-                    if (network != null) {
-                        Row(verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Icon(painterResource(R.drawable.ic_wifi), null,
-                                modifier = Modifier.size(16.dp), tint = relayMuted)
-                            Text(network, style = MaterialTheme.typography.bodyMedium, color = relayMuted)
-                        }
+                    if (showArtwork) {
+                        RelayArtwork(
+                            if (status.tone == ConnectionTone.ONLINE) RelayScene.CONNECTED else RelayScene.WAITING,
+                            Modifier.width(112.dp).height(104.dp)
+                        )
                     }
-                }
-                if (LocalDensity.current.fontScale < 1.25f) {
-                    RelayArtwork(
-                        if (status.tone == ConnectionTone.ONLINE) RelayScene.CONNECTED else RelayScene.WAITING,
-                        Modifier.fillMaxWidth(0.44f).height(114.dp)
-                    )
                 }
             }
             status.detail?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = relayMuted) }

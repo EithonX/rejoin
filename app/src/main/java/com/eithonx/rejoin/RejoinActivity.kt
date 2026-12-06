@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -40,7 +41,12 @@ abstract class RejoinActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Appearance.load(this)
-        enableEdgeToEdge()
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val initialDark = Appearance.current.isDark(systemDark)
+        val initialBars = if (initialDark) SystemBarStyle.dark(Color.TRANSPARENT)
+            else SystemBarStyle.light(Color.TRANSPARENT, 0xFF171B20.toInt())
+        enableEdgeToEdge(statusBarStyle = initialBars, navigationBarStyle = initialBars)
         setContent {
             val dark = Appearance.current.isDark(isSystemInDarkTheme())
             LaunchedEffect(dark) {
@@ -114,7 +120,7 @@ abstract class RejoinActivity : ComponentActivity() {
     protected fun resolveBackgroundIssue(issue: BackgroundHealth.Issue) {
         when (issue) {
             BackgroundHealth.Issue.LOCATION_OFF ->
-                startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                safeStartActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS), "Location settings")
             BackgroundHealth.Issue.BACKGROUND_LOCATION -> {
                 val prefs = getSharedPreferences("profile", MODE_PRIVATE)
                 if (Build.VERSION.SDK_INT == 29 && !prefs.getBoolean("background_prompted", false)) {
@@ -126,21 +132,52 @@ abstract class RejoinActivity : ComponentActivity() {
                 if (RecoveryPrefs.enable(this)) onWifiPermissionResult()
                 else notice("Couldn’t restart checks", "Try again in a moment.")
             }
+            BackgroundHealth.Issue.OPTIMIZED -> requestUnrestrictedBattery()
             else -> openAppSettings()
         }
     }
 
+    protected fun requestUnrestrictedBattery() {
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.fromParts("package", packageName, null)))
+        } catch (_: ActivityNotFoundException) {
+            safeStartActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), "Battery settings")
+        }
+    }
+
+    protected fun openNotificationListenerSettings() {
+        try {
+            startActivity(PortalNotificationListener.settingsIntent(this))
+        } catch (_: ActivityNotFoundException) {
+            safeStartActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS), "Notification access")
+        }
+    }
+
     protected fun openAppSettings() {
-        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.fromParts("package", packageName, null)))
+        safeStartActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+            "App settings"
+        )
+    }
+
+    protected fun safeStartActivity(intent: Intent, fallbackTitle: String) {
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            notice(fallbackTitle, "This settings screen is unavailable on your device.")
+        }
     }
 
     protected fun openSignInPage() {
-        if (!LiveSessionTest.selectedWifiMatches(this)) {
-            notice("Connect to saved Wi-Fi", "Join a saved network before opening its sign-in page.")
-            return
+        WifiProbe.currentAsync(this) { snapshot ->
+            if (isDestroyed || isFinishing) return@currentAsync
+            if (snapshot == null || TrustedNetworks.find(this, snapshot) == null) {
+                notice("Connect to saved Wi-Fi", "Join a saved network before opening its sign-in page.")
+                return@currentAsync
+            }
+            openLink("http://${FortinetPortal.HOST}:${FortinetPortal.PORT}/login?", "Sign-in page")
         }
-        openLink("http://172.16.2.1:1000/login?", "Sign-in page")
     }
 
     protected fun openLink(url: String, title: String) {

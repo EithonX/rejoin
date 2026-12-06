@@ -12,14 +12,6 @@ import java.nio.charset.StandardCharsets
  * Never handles account credentials or authentication tokens.
  */
 object LiveSessionTest {
-    private const val HOST = "172.16.2.1"
-    private const val PORT = 1000
-
-    fun selectedWifiMatches(context: Context): Boolean {
-        val snapshot = WifiProbe.current(context) ?: return false
-        return TrustedNetworks.find(context, snapshot) != null
-    }
-
     fun logout(context: Context): String {
         val snapshot = WifiProbe.current(context)
             ?: return "Wi-Fi unavailable. No logout request sent."
@@ -29,11 +21,11 @@ object LiveSessionTest {
         var socket: Socket? = null
         return try {
             socket = snapshot.network.socketFactory.createSocket()
-            socket.connect(InetSocketAddress(HOST, PORT), 5000)
+            socket.connect(InetSocketAddress(FortinetPortal.HOST, FortinetPortal.PORT), 5000)
             socket.soTimeout = 5000
             val message = "GET /logout? HTTP/1.1\r\n" +
-                "Host: " + HOST + ":" + PORT + "\r\n" +
-                "User-Agent: Rejoin/2.1\r\n" +
+                "Host: " + FortinetPortal.HOST + ":" + FortinetPortal.PORT + "\r\n" +
+                "User-Agent: Rejoin/" + BuildConfig.VERSION_NAME + "\r\n" +
                 "Accept: text/html\r\nConnection: close\r\n\r\n"
             socket.getOutputStream().write(message.toByteArray(StandardCharsets.US_ASCII))
             socket.getOutputStream().flush()

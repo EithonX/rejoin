@@ -10,11 +10,9 @@ internal data class ConnectionObservation(
     fun write(
         editor: SharedPreferences.Editor,
         profileId: String,
-        wifi: WifiProbe.Snapshot,
-        message: String
+        wifi: WifiProbe.Snapshot
     ) {
-        editor.putString("last_result", message)
-            .putString("last_profile_id", profileId)
+        editor.putString("last_profile_id", profileId)
             .putLong("last_network", wifi.network.networkHandle)
             .putString("last_bssid", wifi.bssid)
             .putString("last_wifi_state", state.name)

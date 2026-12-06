@@ -4,7 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URL
@@ -13,22 +13,22 @@ import java.security.cert.CertificateException
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLPeerUnverifiedException
 
-/**
- * Bounded IP-only check tied to exactly the trusted Wi-Fi Network.
- *
- * Cheap path: a single small HTTP request to 1.1.1.1. FortiGate intercepts
- * unauthenticated HTTP with a portal redirect, while normal service returns
- * public Cloudflare trace data. If ambiguous, use verified public HTTPS.
- *
- * We never send credentials here, never resolve DNS, and never ignore TLS.
- */
 object InternetVerifier {
     enum class State { ONLINE, PORTAL, SECURE_PORTAL, CERTIFICATE_ERROR, UNSUPPORTED_PORTAL, UNKNOWN }
-    class Result(val state: State, val details: String, internal val portalPath: String? = null)
+    class Result(
+        val state: State,
+        val details: String,
+        internal val portalPath: String? = null,
+        internal val socketBlocked: Boolean = false
+    )
 
     fun check(context: Context, requiredNetwork: Network? = null): Result {
         val snapshot = WifiProbe.current(context, requiredNetwork)
             ?: return Result(State.UNKNOWN, "Wi-Fi identity not available")
+        return check(context, snapshot)
+    }
+
+    internal fun check(context: Context, snapshot: WifiProbe.Snapshot): Result {
         if (TrustedNetworks.find(context, snapshot) == null)
             return Result(State.UNKNOWN, "Not a trusted Wi-Fi; no test sent")
 
@@ -66,12 +66,16 @@ object InternetVerifier {
     private fun publicHttps(network: Network): Result {
         val failures = mutableListOf<String>()
         var certificateFailure = false
+        var socketBlocked = false
         var redirect: Result? = null
         for (ip in arrayOf("1.1.1.1", "1.0.0.1")) {
             var conn: HttpsURLConnection? = null
+            var activeHandle: Closeable? = null
             try {
                 conn = network.openConnection(URL("https://$ip/cdn-cgi/trace"))
                     as HttpsURLConnection
+                activeHandle = Closeable { conn.disconnect() }
+                FortinetPortal.registerActiveConnection(activeHandle)
                 conn.connectTimeout = 2200
                 conn.readTimeout = 2200
                 conn.instanceFollowRedirects = false
@@ -103,54 +107,57 @@ object InternetVerifier {
                     generateSequence<Throwable>(e) { it.cause }.take(8).any { it is CertificateException }) {
                     certificateFailure = true
                 }
+                if (FortinetPortal.isSocketPermissionDenied(e)) {
+                    socketBlocked = true
+                }
                 failures.add(e.javaClass.simpleName)
             } finally {
+                activeHandle?.let(FortinetPortal::unregisterActiveConnection)
                 conn?.disconnect()
             }
         }
         if (certificateFailure)
             return Result(State.CERTIFICATE_ERROR, "Certificate verification failed during the HTTPS check")
-        return redirect ?: Result(State.UNKNOWN, "Could not confirm internet or portal (" +
-            failures.take(2).joinToString(", ") + ")")
+        return redirect ?: Result(
+            State.UNKNOWN,
+            "Could not confirm internet or portal (" + failures.take(2).joinToString(", ") + ")",
+            socketBlocked = socketBlocked
+        )
     }
 
     private fun publicHttp(network: Network): Result? {
         var socket: java.net.Socket? = null
         return try {
             socket = network.socketFactory.createSocket()
+            FortinetPortal.registerActiveConnection(socket)
             socket.connect(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)), 80), 2200)
             socket.soTimeout = 2200
             val request = "GET /cdn-cgi/trace HTTP/1.1\r\nHost: 1.1.1.1\r\n" +
                 "Accept: text/plain\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n"
             socket.getOutputStream().write(request.toByteArray(StandardCharsets.US_ASCII))
             socket.getOutputStream().flush()
-            val out = ByteArrayOutputStream()
-            val buffer = ByteArray(1024)
-            try {
-                while (out.size() < 4096) {
-                    val n = socket.getInputStream().read(buffer, 0, minOf(buffer.size, 4096 - out.size()))
-                    if (n <= 0) break
-                    out.write(buffer, 0, n)
-                }
-            } catch (_: Exception) {
-                if (out.size() == 0) return null
-            }
-            val response = out.toString(StandardCharsets.ISO_8859_1.name())
+            val response = FortinetPortal.readHttpResponse(socket.getInputStream(), 16384) ?: return null
             val headers = response.substringBefore("\r\n\r\n")
-            val body = response.substringAfter("\r\n\r\n", "")
+            var body = response.substringAfter("\r\n\r\n", "")
+            if (FortinetPortal.isChunkedTransfer(headers)) {
+                body = FortinetPortal.unchunk(body) ?: return null
+            }
             interpretPublicHttp(headers, body)
         } catch (_: Exception) { null }
-        finally { try { socket?.close() } catch (_: Exception) {} }
+        finally {
+            socket?.let(FortinetPortal::unregisterActiveConnection)
+            try { socket?.close() } catch (_: Exception) {}
+        }
     }
 
     internal fun interpretPublicHttp(headers: String, body: String): Result? {
         val status = headers.substringBefore("\r\n")
-        if (status.contains(" 200 ") && body.contains("colo=") && body.contains("http="))
+        val code = status.substringAfter(' ').substringBefore(' ').toIntOrNull() ?: 0
+        if (code == 200 && body.contains("colo=") && body.contains("http="))
             return Result(State.ONLINE, "Public internet verified on Wi-Fi (one IP-only request)")
 
         val location = headers.lineSequence()
             .firstOrNull { it.startsWith("Location:", true) }?.substringAfter(':')?.trim()
-        val code = status.substringAfter(' ').substringBefore(' ').toIntOrNull() ?: 0
         if (code in 300..399) {
             redirectProblem(location)?.let { return it }
         }

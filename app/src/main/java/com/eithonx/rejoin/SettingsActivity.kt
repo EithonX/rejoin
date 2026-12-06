@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.AlertDialog
@@ -70,7 +71,8 @@ class SettingsActivity : RejoinActivity() {
                         }
                     }
                 },
-                confirmButton = { TextButton(onClick = dismiss) { Text("Cancel") } }
+                dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+                confirmButton = {}
             )
         }
     }
@@ -98,13 +100,13 @@ internal fun SettingsScreen(
                 1 -> "1 network saved"
                 else -> "${ui.networks} networks saved"
             }, R.drawable.ic_wifi, onNetworks)
-            HorizontalDivider()
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             ActionRow("Saved logins", when (ui.logins) {
                 0 -> "No logins saved"
                 1 -> "1 login saved"
                 else -> "${ui.logins} logins saved"
             }, R.drawable.ic_key, onLogins)
-            HorizontalDivider()
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             ActionRow("Auto sign-in", ui.automation, R.drawable.ic_shield, onAutomation)
         }
 
@@ -114,7 +116,7 @@ internal fun SettingsScreen(
         SectionLabel("Support")
         ListGroup {
             ActionRow("Troubleshooting", icon = R.drawable.ic_activity, onClick = onHelp)
-            HorizontalDivider()
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             ActionRow("About", "Version and updates", R.drawable.ic_about, onAbout)
         }
     }

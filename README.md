@@ -18,9 +18,9 @@ Rejoin is an independent project that currently supports Chandigarh University�
 
 1. Connect to Wi-Fi and save the network in Rejoin.
 2. Enter the username and password you use on its sign-in page.
-3. To sign in automatically, turn on **Auto sign-in** and grant background location access if Android asks for it.
+3. To sign in automatically, turn on **Auto sign-in** and grant background location access if Android asks for it. For best reliability in Doze mode, allow unrestricted battery and optionally enable the **Portal notification trigger** in **Auto sign-in**.
 
-Manage saved networks and logins in **Settings**. Open **Settings → About** to check for an update.
+Manage saved networks and logins in **Settings**. Open **Settings → About** to check for an update (on Android 6.0, updates open the release page in your browser).
 
 ## Build
 

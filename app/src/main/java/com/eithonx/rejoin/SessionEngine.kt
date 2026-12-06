@@ -1,41 +1,73 @@
 package com.eithonx.rejoin
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import com.eithonx.rejoin.InternetVerifier.State
 import com.eithonx.rejoin.RecoveryPolicy.Outcome
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 object SessionEngine {
-    data class Result(val message: String, val outcome: Outcome, val busy: Boolean = false)
+    data class Result(
+        val message: String,
+        val outcome: Outcome,
+        val busy: Boolean = false,
+        val wifi: WifiProbe.Snapshot? = null
+    )
 
     private val running = AtomicBoolean(false)
-    private const val COOLDOWN_MS = 20 * 60_000L
+    private val pendingBackgroundCheck = AtomicBoolean(false)
+    @Volatile
+    private var pendingNetwork: Network? = null
+
+    private fun isVpnActive(context: Context): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        return cm.getNetworkCapabilities(cm.activeNetwork)
+            ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+    }
+
+    private fun isWifiValidated(context: Context, network: Network): Boolean {
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        return cm.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+    }
 
     fun run(
         context: Context,
         userInitiated: Boolean = false,
         explicitlyLoggedOut: Boolean = false,
-        progress: (String) -> Unit = {},
         requiredNetwork: Network? = null,
         requiredProfileId: String? = null,
+        skipConfirmDelay: Boolean = false,
         onSubmitting: () -> Unit = {}
     ): Result {
         if (!running.compareAndSet(false, true)) {
+            if (!userInitiated) {
+                pendingNetwork = requiredNetwork
+                pendingBackgroundCheck.set(true)
+            }
             return Result("Another connection check is running", Outcome.UNKNOWN, busy = true)
+        }
+        if (!userInitiated) {
+            RecoveryScheduler.recordBackgroundStart(context)
         }
         val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
         var checkedWifi: WifiProbe.Snapshot? = null
         var checkedProfileId: String? = null
         var state = State.UNKNOWN
+        var activeAccount: CredentialVault.ResolvedLogin? = null
+        var submitted = false
+        var lastOutcome = Outcome.UNKNOWN
 
         fun finish(outcome: Outcome, message: String): Result {
+            lastOutcome = outcome
             val wifi = checkedWifi
             val profileId = checkedProfileId
             if (wifi != null && profileId != null && WifiProbe.current(context, wifi.network) == wifi) {
                 val editor = prefs.edit()
-                ConnectionObservation(state, outcome).write(editor, profileId, wifi, message)
+                ConnectionObservation(state, outcome).write(editor, profileId, wifi)
                 editor.apply()
             }
             val event = when (outcome) {
@@ -50,7 +82,17 @@ object SessionEngine {
                 else -> null
             }
             if (event != null) ActivityHistory.record(context, event)
-            return Result(message, outcome)
+            return Result(message, outcome, wifi = checkedWifi)
+        }
+
+        fun vpnOutcome(snapshot: WifiProbe.Snapshot, allowValidatedOnline: Boolean): Result {
+            return if (allowValidatedOnline && isWifiValidated(context, snapshot.network)) {
+                state = State.ONLINE
+                NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot)
+                finish(Outcome.HEALTHY, "Internet online")
+            } else {
+                finish(Outcome.VPN_BLOCKED, "Bypass Rejoin in your VPN app or pause the VPN to sign in.")
+            }
         }
 
         try {
@@ -68,49 +110,77 @@ object SessionEngine {
             checkedWifi = snapshot
             checkedProfileId = trusted.id
 
-            progress("Checking internet on the saved Wi-Fi")
-            val initial = InternetVerifier.check(context, snapshot.network)
+            val initial = InternetVerifier.check(context, snapshot)
             state = initial.state
             val initialOutcome = ConnectionObservation.outcomeFor(state)
             if (state == State.ONLINE) {
                 prefs.edit().remove("manual_test_until").apply()
+                if (CredentialVault.hasPendingFailureCooldown(context)) {
+                    CredentialVault.resolve(context, trusted)?.let {
+                        CredentialVault.clearFailedAttempt(context, it)
+                    }
+                }
+                NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot)
                 return finish(Outcome.HEALTHY, "Internet online")
             }
-            if (initialOutcome.stopsAutomaticSubmission) return finish(initialOutcome, initial.details)
+            if (state == State.UNKNOWN && initial.socketBlocked && isVpnActive(context)) {
+                return vpnOutcome(snapshot, allowValidatedOnline = true)
+            }
+            if (initialOutcome.stopsAutomaticSubmission) {
+                if (state == State.SECURE_PORTAL || state == State.UNSUPPORTED_PORTAL) {
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
+                }
+                return finish(initialOutcome, initial.details)
+            }
             if (state != State.PORTAL && !explicitlyLoggedOut) return finish(initialOutcome, initial.details)
-            if (!prefs.getBoolean("http_opt_in", false))
+            if (!prefs.getBoolean("http_opt_in", false)) {
+                NetworkStatusHint.reportPortalDetected(context, snapshot)
                 return finish(Outcome.PORTAL, "Sign-in permission needed")
+            }
             val account = CredentialVault.resolve(context, trusted)
-                ?: return finish(Outcome.PORTAL, "No saved login for this Wi-Fi")
-            if (CredentialVault.wasRejected(context, account))
+            if (account == null) {
+                NetworkStatusHint.reportPortalDetected(context, snapshot)
+                return finish(Outcome.PORTAL, "No saved login for this Wi-Fi")
+            }
+            activeAccount = account
+            if (CredentialVault.wasRejected(context, account)) {
+                NetworkStatusHint.reportPortalDetected(context, snapshot)
                 return finish(Outcome.REJECTED, "The portal rejected this saved login")
+            }
 
             var portalPath = initial.portalPath
             if (!userInitiated) {
-                val sinceAttempt = System.currentTimeMillis() - CredentialVault.lastAttempt(context, account)
-                if (sinceAttempt in 0L until COOLDOWN_MS)
+                val cooldownMs = RecoveryPolicy.failureCooldownMs(CredentialVault.failureStreak(context, account))
+                val sinceFailure = System.currentTimeMillis() - CredentialVault.lastFailedAttempt(context, account)
+                if (cooldownMs > 0L && sinceFailure in 0L until cooldownMs) {
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
                     return finish(Outcome.COOLDOWN, "Waiting for the next sign-in attempt")
-                if (portalPath == null) {
-                    progress("Confirming the sign-in page")
+                }
+                if (!skipConfirmDelay && portalPath == null) {
                     Thread.sleep(Random.nextLong(2_000L, 7_001L))
-                    val confirmed = InternetVerifier.check(context, snapshot.network)
+                    val confirmed = InternetVerifier.check(context, snapshot)
                     state = confirmed.state
-                    if (state != State.PORTAL)
+                    if (state != State.PORTAL) {
+                        if (state == State.ONLINE) {
+                            NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot)
+                        }
                         return finish(ConnectionObservation.outcomeFor(state), confirmed.details)
+                    }
                     portalPath = confirmed.portalPath
                 }
             }
 
             val submission = FortinetLoginV2.submitOnce(
-                context, snapshot.network, account.username, account.password, progress, portalPath
+                snapshot.network, account.username, account.password, portalPath
             ) {
-                val current = WifiProbe.current(context, snapshot.network)
+                val current = WifiProbe.current(context, snapshot.network, bypassCache = true)
                 val profile = current?.let { TrustedNetworks.find(context, it) }
                 val latest = profile?.let { CredentialVault.resolve(context, it) }
                 val canSubmit = current == snapshot && profile?.id == trusted.id &&
                     latest != null && latest.id == account.id && latest.revision == account.revision &&
                     prefs.getBoolean("http_opt_in", false) && (userInitiated || RecoveryPrefs.enabled(context))
                 if (canSubmit) {
+                    submitted = true
                     CredentialVault.recordAttempt(context, account, System.currentTimeMillis())
                     onSubmitting()
                 }
@@ -119,37 +189,57 @@ object SessionEngine {
             when (submission.status) {
                 FortinetLoginV2.Submission.SECURE_PORTAL -> {
                     state = State.SECURE_PORTAL
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.SECURE_PORTAL, submission.summary)
                 }
                 FortinetLoginV2.Submission.UNSUPPORTED_PORTAL -> {
                     state = State.UNSUPPORTED_PORTAL
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.UNSUPPORTED_PORTAL, submission.summary)
                 }
                 FortinetLoginV2.Submission.CANCELLED -> return finish(Outcome.UNKNOWN, submission.summary)
-                FortinetLoginV2.Submission.FORM_UNAVAILABLE ->
+                FortinetLoginV2.Submission.VPN_BLOCKED -> {
+                    if (!isVpnActive(context)) {
+                        NetworkStatusHint.reportPortalDetected(context, snapshot)
+                        CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
+                        return finish(Outcome.PORTAL_FORM_FAILED, submission.summary)
+                    }
+                    return vpnOutcome(snapshot, allowValidatedOnline = false)
+                }
+                FortinetLoginV2.Submission.FORM_UNAVAILABLE -> {
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.PORTAL_FORM_FAILED, submission.summary)
+                }
                 FortinetLoginV2.Submission.REJECTED -> {
                     state = State.PORTAL
+                    NetworkStatusHint.reportPortalDetected(context, snapshot)
                     CredentialVault.recordRejection(context, account, rejected = true)
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.REJECTED, submission.summary)
                 }
                 FortinetLoginV2.Submission.SENT -> Unit
             }
 
-            progress("Verifying internet after sign-in")
             Thread.sleep(1_200L)
-            val confirmed = InternetVerifier.check(context, snapshot.network)
+            val confirmed = InternetVerifier.check(context, snapshot)
             state = confirmed.state
             if (state == State.ONLINE) {
                 CredentialVault.recordRejection(context, account, rejected = false)
+                CredentialVault.clearFailedAttempt(context, account)
                 prefs.edit()
-                    .putLong("last_success", System.currentTimeMillis())
-                    .putLong("last_success_" + trusted.id, System.currentTimeMillis())
                     .remove("manual_test_until")
                     .apply()
-                NetworkStatusHint.requestAfterVerifiedOnline(context)
+                NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot)
                 return finish(Outcome.RECOVERED, "Internet restored")
             }
+            if (confirmed.socketBlocked && isVpnActive(context)) {
+                return vpnOutcome(snapshot, allowValidatedOnline = false)
+            }
+            NetworkStatusHint.reportPortalDetected(context, snapshot)
+            CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
             val confirmedOutcome = ConnectionObservation.outcomeFor(state)
             if (confirmedOutcome.stopsAutomaticSubmission) return finish(confirmedOutcome, confirmed.details)
             return finish(Outcome.VERIFY_FAILED, submission.summary + ". " + confirmed.details)
@@ -157,9 +247,29 @@ object SessionEngine {
             Thread.currentThread().interrupt()
             return finish(Outcome.UNKNOWN, "Check interrupted")
         } catch (e: Exception) {
+            if (isVpnActive(context) && FortinetPortal.isSocketPermissionDenied(e) && checkedWifi != null) {
+                return vpnOutcome(checkedWifi!!, allowValidatedOnline = false)
+            }
+            if (submitted) {
+                activeAccount?.let { CredentialVault.recordFailedAttempt(context, it, System.currentTimeMillis()) }
+            }
             return finish(Outcome.FAILED, "Connection check failed (" + e.javaClass.simpleName + ")")
         } finally {
             running.set(false)
+            if (pendingBackgroundCheck.compareAndSet(true, false)) {
+                val nextNetwork = pendingNetwork
+                pendingNetwork = null
+                if (lastOutcome != Outcome.HEALTHY &&
+                    lastOutcome != Outcome.RECOVERED &&
+                    !lastOutcome.stopsAutomaticSubmission) {
+                    RecoveryScheduler.scheduleEvent(
+                        context.applicationContext,
+                        delayMs = 5_000L,
+                        network = nextNetwork,
+                        skipCandidateCheck = true
+                    )
+                }
+            }
         }
     }
 }

@@ -3,6 +3,7 @@ package com.eithonx.rejoin
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
@@ -119,11 +120,11 @@ class NetworkDetailsActivity : RejoinActivity() {
                                 trailingContent = { Switch(checked = followsDefault, onCheckedChange = null) },
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent)
                             )
-                            HorizontalDivider()
+                            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                         }
                         Column(Modifier.selectableGroup()) {
                             accounts.forEachIndexed { index, account ->
-                                if (index > 0) HorizontalDivider()
+                                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                                 SavedLoginRow(account, account.id == defaultId, account.id == selectedId) {
                                     if (account.id != selectedId) {
                                         assignment = account.id

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.PowerManager
 import java.text.DateFormat
 import java.util.Date
 
@@ -19,6 +20,9 @@ internal object ConnectionDiagnostics {
         val observation = if (wifi != null && profile != null)
             ConnectionObservation.read(preferences, profile.id, wifi) else null
         val background = BackgroundHealth.inspect(context)
+        val unrestrictedBattery = context.getSystemService(PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(context.packageName)
+        val notificationTrigger = PortalNotificationListener.isEnabled(context)
         val active = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
         val wifiCapabilities = wifi?.let { connectivity.getNetworkCapabilities(it.network) }
         val precise = context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) ==
@@ -41,9 +45,17 @@ internal object ConnectionDiagnostics {
             appendLine("Saved login assigned: ${yesNo(account != null)}")
             appendLine("Unencrypted sign-in allowed: ${yesNo(preferences.getBoolean("http_opt_in", false))}")
             appendLine("Auto sign-in: ${if (background.enabled) "On" else "Off"}")
+            appendLine("Battery unrestricted: ${yesNo(unrestrictedBattery)}")
+            appendLine("Notification trigger: ${yesNo(notificationTrigger)}")
             background.issue?.let { appendLine("Background setup: ${it.title}") }
+            preferences.getString("last_register_error", null)?.let { appendLine("Callback error: $it") }
             appendLine("Background check: $history")
             appendLine("Last background check: ${date(background.lastRun)}")
+            preferences.getString("background_last_result", null)?.takeIf { it.isNotBlank() }?.let {
+                appendLine("Last background result: $it")
+            }
+            val nextIdle = preferences.getLong("next_idle_check_at", 0L)
+            if (nextIdle > 0L) appendLine("Next idle check: ${date(nextIdle)}")
             if (observation != null) {
                 appendLine("Last check on this Wi-Fi: ${date(observation.at)}")
                 appendLine("Wi-Fi outcome: ${observation.outcome.name.replace('_', ' ').lowercase()}")
@@ -51,6 +63,8 @@ internal object ConnectionDiagnostics {
             if (account != null) {
                 appendLine("Saved login rejected: ${yesNo(CredentialVault.wasRejected(context, account))}")
                 appendLine("Last attempt for this login: ${date(CredentialVault.lastAttempt(context, account))}")
+                val lastFailure = CredentialVault.lastFailedAttempt(context, account)
+                if (lastFailure > 0L) appendLine("Last failed attempt: ${date(lastFailure)}")
             }
         }.trimEnd()
     }

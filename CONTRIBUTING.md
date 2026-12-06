@@ -10,6 +10,6 @@ Before submitting changes:
 - Confirm that trusted Wi-Fi matching and router-to-login selection fail closed.
 - Test account migration, password retention, switching defaults, linked-account deletion and untrusted Wi-Fi.
 - Keep passwords, cookies, session tokens and personal identifiers out of logs, issue reports and screenshots.
-- Avoid unnecessary foreground services, tight polling and battery-optimization bypasses.
+- Avoid unnecessary foreground services and tight polling.
 
 See [Security](SECURITY.md).

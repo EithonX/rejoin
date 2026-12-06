@@ -41,20 +41,42 @@ class LoginsActivity : RejoinActivity() {
     override fun Screen() {
         val accounts = remember(revision) { CredentialVault.list(this) }
         val defaultId = remember(revision) { CredentialVault.defaultId(this) }
+        val corrupted = remember(revision) { CredentialVault.isCorrupted(this) }
         Page("Saved logins") {
-            if (accounts.isEmpty()) {
+            if (corrupted) {
+                ScreenIntro(
+                    "Saved logins need to be reset",
+                    "Your saved logins can no longer be decrypted after a system change."
+                )
+                PageButton("Reset saved logins") { confirmResetCorrupted() }
+            } else if (accounts.isEmpty()) {
                 ScreenIntro("Add your first login", "Use the login from your Wi-Fi sign-in page.")
             }
             if (accounts.isNotEmpty()) ListGroup {
                 accounts.forEachIndexed { index, account ->
-                    if (index > 0) HorizontalDivider()
+                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     val isDefault = account.id == defaultId
                     SavedLoginRow(account, isDefault) {
                         manageLogin(account, isDefault)
                     }
                 }
             }
-            PageButton("Add login", filled = accounts.isEmpty()) { openEditor() }
+            PageButton("Add login", filled = accounts.isEmpty() && !corrupted) { openEditor() }
+        }
+    }
+
+    private fun confirmResetCorrupted() {
+        confirm(
+            "Reset saved logins?",
+            "This clears unreadable login data so you can save a new login.",
+            "Reset",
+            "Cancel"
+        ) {
+            if (CredentialVault.resetCorrupted(this)) {
+                RecoveryScheduler.disable(this)
+                ActivityHistory.record(this, "Unreadable saved logins reset")
+                revision++
+            }
         }
     }
 
@@ -68,19 +90,24 @@ class LoginsActivity : RejoinActivity() {
                 onDismissRequest = dismiss,
                 title = { Text(account.label) },
                 text = {
-                    ListGroup {
+                    Column {
                         ActionRow("Edit login") { dismiss(); openEditor(account.id) }
-                        if (!isDefault) ActionRow("Make default") {
-                            dismiss()
-                            if (CredentialVault.setDefault(this, account.id)) {
-                                ActivityHistory.record(this, "Default login updated")
-                                revision++
-                            } else notice("Couldn’t change the default login", "Try again.")
+                        if (!isDefault) {
+                            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                            ActionRow("Make default") {
+                                dismiss()
+                                if (CredentialVault.setDefault(this@LoginsActivity, account.id)) {
+                                    ActivityHistory.record(this@LoginsActivity, "Default login updated")
+                                    revision++
+                                } else notice("Couldn’t change the default login", "Try again.")
+                            }
                         }
+                        HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                         ActionRow("Remove login") { dismiss(); confirmRemove(account) }
                     }
                 },
-                confirmButton = { TextButton(onClick = dismiss) { Text("Cancel") } }
+                dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+                confirmButton = {}
             )
         }
     }

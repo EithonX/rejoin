@@ -16,7 +16,9 @@ object BackgroundHealth {
         RESTRICTED("Background activity is restricted",
             "Allow background activity so Android can run sign-in checks.", "Open app settings"),
         NO_JOB("Background checks are paused", "Restart the scheduled checks.", "Restart checks"),
-        OPTIMIZED("Checks may run later", "Android can delay checks to save battery.", "Open app settings", required = false)
+        OPTIMIZED("Allow unrestricted battery",
+            "Let Rejoin run in the background without Android delaying checks in Doze mode.",
+            "Allow unrestricted", required = false)
     }
 
     data class State(val enabled: Boolean, val issue: Issue?, val lastRun: Long)
@@ -28,7 +30,7 @@ object BackgroundHealth {
         val issue = when {
             context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
                 PackageManager.PERMISSION_GRANTED -> Issue.PRECISE_LOCATION
-            !WifiProbe.locationEnabled(context) -> Issue.LOCATION_OFF
+            Build.VERSION.SDK_INT >= 27 && !WifiProbe.locationEnabled(context) -> Issue.LOCATION_OFF
             Build.VERSION.SDK_INT >= 29 &&
                 context.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) !=
                 PackageManager.PERMISSION_GRANTED -> Issue.BACKGROUND_LOCATION

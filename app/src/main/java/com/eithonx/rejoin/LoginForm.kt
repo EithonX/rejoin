@@ -7,7 +7,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -46,9 +48,72 @@ internal fun LoginForm(
     var password by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var consent by rememberSaveable { mutableStateOf(consentGranted) }
-    var usernameError by remember { mutableStateOf<String?>(null) }
-    var passwordError by remember { mutableStateOf<String?>(null) }
-    var saveError by remember { mutableStateOf<String?>(null) }
+    var usernameError by rememberSaveable { mutableStateOf<String?>(null) }
+    var passwordError by rememberSaveable { mutableStateOf<String?>(null) }
+    var saveError by rememberSaveable { mutableStateOf<String?>(null) }
+    var showResetPrompt by remember { mutableStateOf(false) }
+
+    fun saveNow(resetCorrupt: Boolean = false) {
+        val uid = username.trim()
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        if (resetCorrupt) CredentialVault.resetCorrupted(context)
+        saveError = when {
+            !consent -> "Allow sign-in to continue."
+            !consentOnly && !CredentialVault.upsert(context, existing?.id,
+                name.ifBlank { "Wi-Fi login" }, uid, password) -> "Couldn’t save your login. Try again."
+            !prefs.getBoolean("http_opt_in", false) &&
+                !prefs.edit().putBoolean("http_opt_in", true).commit() ->
+                "Couldn’t save your sign-in permission. Try again."
+            else -> null
+        }
+        if (saveError == null) {
+            password = ""
+            keyboard?.hide()
+            onSaved()
+        }
+    }
+
+    fun submit() {
+        val uid = username.trim()
+        usernameError = when {
+            consentOnly -> null
+            uid.isBlank() -> "Enter your username."
+            uid.length > 128 -> "Use 128 characters or fewer."
+            else -> null
+        }
+        passwordError = when {
+            consentOnly -> null
+            existing == null && password.isBlank() -> "Enter your password."
+            password.length > 512 -> "Use 512 characters or fewer."
+            else -> null
+        }
+        if (usernameError == null && passwordError == null) {
+            if (!consent) {
+                saveError = "Allow sign-in to continue."
+                return
+            }
+            if (!consentOnly && CredentialVault.isCorrupted(context)) {
+                showResetPrompt = true
+                return
+            }
+            saveNow()
+        }
+    }
+
+    if (showResetPrompt) {
+        AlertDialog(
+            onDismissRequest = { showResetPrompt = false },
+            title = { Text("Reset unreadable logins?") },
+            text = { Text("Saved logins can no longer be decrypted after a system change. Reset the vault and save this login?") },
+            dismissButton = { TextButton(onClick = { showResetPrompt = false }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    showResetPrompt = false
+                    saveNow(resetCorrupt = true)
+                }) { Text("Reset and save") }
+            }
+        )
+    }
 
     if (!consentOnly) {
         if (includeName) {
@@ -70,6 +135,7 @@ internal fun LoginForm(
             label = { Text(if (existing == null) "Password" else "New password") },
             singleLine = true, modifier = Modifier.fillMaxWidth(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { submit() }),
             visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
             trailingIcon = {
                 TextButton(onClick = { passwordVisible = !passwordVisible }) {
@@ -102,36 +168,5 @@ internal fun LoginForm(
     }
 
     saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    PageButton(if (consentOnly) "Save permission" else "Save login") {
-        val uid = username.trim()
-        usernameError = when {
-            consentOnly -> null
-            uid.isBlank() -> "Enter your username."
-            uid.length > 128 -> "Use 128 characters or fewer."
-            else -> null
-        }
-        passwordError = when {
-            consentOnly -> null
-            existing == null && password.isBlank() -> "Enter your password."
-            password.length > 512 -> "Use 512 characters or fewer."
-            else -> null
-        }
-        if (usernameError == null && passwordError == null) {
-            val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
-            saveError = when {
-                !consent -> "Allow sign-in to continue."
-                !consentOnly && !CredentialVault.upsert(context, existing?.id,
-                    name.ifBlank { "Wi-Fi login" }, uid, password) -> "Couldn’t save your login. Try again."
-                !prefs.getBoolean("http_opt_in", false) &&
-                    !prefs.edit().putBoolean("http_opt_in", true).commit() ->
-                    "Couldn’t save your sign-in permission. Try again."
-                else -> null
-            }
-            if (saveError == null) {
-                password = ""
-                keyboard?.hide()
-                onSaved()
-            }
-        }
-    }
+    PageButton(if (consentOnly) "Save permission" else "Save login") { submit() }
 }

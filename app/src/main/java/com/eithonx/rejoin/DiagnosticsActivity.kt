@@ -6,6 +6,7 @@ import android.widget.Toast
 import android.os.Build
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -18,6 +19,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import java.util.concurrent.Executors
 
 class DiagnosticsActivity : RejoinActivity() {
@@ -39,9 +41,9 @@ class DiagnosticsActivity : RejoinActivity() {
                 SectionLabel("Connection")
                 ListGroup {
                     ActionRow("Check internet", onClick = { test(Test.CHECK) })
-                    HorizontalDivider()
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ActionRow("Try sign-in once", "Use the saved login", onClick = ::confirmSignIn)
-                    HorizontalDivider()
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ActionRow("Open sign-in page", "Continue in your browser", onClick = ::openSignInPage)
                 }
                 SectionLabel("Diagnostics")
@@ -52,7 +54,7 @@ class DiagnosticsActivity : RejoinActivity() {
                 SectionLabel("Advanced")
                 ListGroup {
                     ActionRow("Log out of Wi-Fi", "May disconnect other devices", onClick = ::confirmLogout)
-                    HorizontalDivider()
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     ActionRow("Erase saved logins", "Delete passwords from this device", onClick = ::confirmErase)
                 }
             }
@@ -60,7 +62,17 @@ class DiagnosticsActivity : RejoinActivity() {
     }
 
     private fun showReport() {
-        val report = ConnectionDiagnostics.report(this)
+        worker.execute {
+            val report = ConnectionDiagnostics.report(applicationContext)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    displayReportDialog(report)
+                }
+            }
+        }
+    }
+
+    private fun displayReportDialog(report: String) {
         showDialog { dismiss ->
             AlertDialog(
                 onDismissRequest = dismiss,
@@ -133,7 +145,7 @@ class DiagnosticsActivity : RejoinActivity() {
     }
 
     override fun onDestroy() {
-        worker.shutdownNow()
+        if (isChangingConfigurations) worker.shutdown() else worker.shutdownNow()
         super.onDestroy()
     }
 }

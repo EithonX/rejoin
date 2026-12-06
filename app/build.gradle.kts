@@ -25,8 +25,8 @@ android {
         applicationId = "com.eithonx.rejoin"
         minSdk = 23
         targetSdk = 35
-        versionCode = 22
-        versionName = "2.4.0-rc4"
+        versionCode = 23
+        versionName = "2.4.0-rc5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
