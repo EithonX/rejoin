@@ -65,7 +65,7 @@ internal object FortinetPortal {
     }
 
     fun requestPath(link: String, fromGateway: Boolean = false): String? {
-        if (link.any { it.isISOControl() }) return null
+        if (link.contains('\r') || link.contains('\n')) return null
         val uri = runCatching { URI(link.trim()) }.getOrNull() ?: return null
         if (uri.rawFragment != null || uri.rawUserInfo != null) return null
         if (uri.isAbsolute) {
