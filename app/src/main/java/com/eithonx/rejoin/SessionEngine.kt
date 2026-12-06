@@ -11,7 +11,6 @@ object SessionEngine {
     data class Result(val message: String, val outcome: Outcome, val busy: Boolean = false)
 
     private val running = AtomicBoolean(false)
-    private const val COOLDOWN_MS = 20 * 60_000L
 
     fun run(
         context: Context,
@@ -20,6 +19,7 @@ object SessionEngine {
         progress: (String) -> Unit = {},
         requiredNetwork: Network? = null,
         requiredProfileId: String? = null,
+        skipConfirmDelay: Boolean = false,
         onSubmitting: () -> Unit = {}
     ): Result {
         if (!running.compareAndSet(false, true)) {
@@ -29,6 +29,8 @@ object SessionEngine {
         var checkedWifi: WifiProbe.Snapshot? = null
         var checkedProfileId: String? = null
         var state = State.UNKNOWN
+        var activeAccount: CredentialVault.ResolvedLogin? = null
+        var submitted = false
 
         fun finish(outcome: Outcome, message: String): Result {
             val wifi = checkedWifi
@@ -74,6 +76,11 @@ object SessionEngine {
             val initialOutcome = ConnectionObservation.outcomeFor(state)
             if (state == State.ONLINE) {
                 prefs.edit().remove("manual_test_until").apply()
+                if (CredentialVault.hasPendingFailureCooldown(context)) {
+                    CredentialVault.resolve(context, trusted)?.let {
+                        CredentialVault.clearFailedAttempt(context, it)
+                    }
+                }
                 return finish(Outcome.HEALTHY, "Internet online")
             }
             if (initialOutcome.stopsAutomaticSubmission) return finish(initialOutcome, initial.details)
@@ -82,15 +89,17 @@ object SessionEngine {
                 return finish(Outcome.PORTAL, "Sign-in permission needed")
             val account = CredentialVault.resolve(context, trusted)
                 ?: return finish(Outcome.PORTAL, "No saved login for this Wi-Fi")
+            activeAccount = account
             if (CredentialVault.wasRejected(context, account))
                 return finish(Outcome.REJECTED, "The portal rejected this saved login")
 
             var portalPath = initial.portalPath
             if (!userInitiated) {
-                val sinceAttempt = System.currentTimeMillis() - CredentialVault.lastAttempt(context, account)
-                if (sinceAttempt in 0L until COOLDOWN_MS)
+                val cooldownMs = RecoveryPolicy.failureCooldownMs(CredentialVault.failureStreak(context, account))
+                val sinceFailure = System.currentTimeMillis() - CredentialVault.lastFailedAttempt(context, account)
+                if (cooldownMs > 0L && sinceFailure in 0L until cooldownMs)
                     return finish(Outcome.COOLDOWN, "Waiting for the next sign-in attempt")
-                if (portalPath == null) {
+                if (!skipConfirmDelay && portalPath == null) {
                     progress("Confirming the sign-in page")
                     Thread.sleep(Random.nextLong(2_000L, 7_001L))
                     val confirmed = InternetVerifier.check(context, snapshot.network)
@@ -111,6 +120,7 @@ object SessionEngine {
                     latest != null && latest.id == account.id && latest.revision == account.revision &&
                     prefs.getBoolean("http_opt_in", false) && (userInitiated || RecoveryPrefs.enabled(context))
                 if (canSubmit) {
+                    submitted = true
                     CredentialVault.recordAttempt(context, account, System.currentTimeMillis())
                     onSubmitting()
                 }
@@ -119,18 +129,23 @@ object SessionEngine {
             when (submission.status) {
                 FortinetLoginV2.Submission.SECURE_PORTAL -> {
                     state = State.SECURE_PORTAL
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.SECURE_PORTAL, submission.summary)
                 }
                 FortinetLoginV2.Submission.UNSUPPORTED_PORTAL -> {
                     state = State.UNSUPPORTED_PORTAL
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.UNSUPPORTED_PORTAL, submission.summary)
                 }
                 FortinetLoginV2.Submission.CANCELLED -> return finish(Outcome.UNKNOWN, submission.summary)
-                FortinetLoginV2.Submission.FORM_UNAVAILABLE ->
+                FortinetLoginV2.Submission.FORM_UNAVAILABLE -> {
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.PORTAL_FORM_FAILED, submission.summary)
+                }
                 FortinetLoginV2.Submission.REJECTED -> {
                     state = State.PORTAL
                     CredentialVault.recordRejection(context, account, rejected = true)
+                    CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
                     return finish(Outcome.REJECTED, submission.summary)
                 }
                 FortinetLoginV2.Submission.SENT -> Unit
@@ -142,14 +157,16 @@ object SessionEngine {
             state = confirmed.state
             if (state == State.ONLINE) {
                 CredentialVault.recordRejection(context, account, rejected = false)
+                CredentialVault.clearFailedAttempt(context, account)
                 prefs.edit()
                     .putLong("last_success", System.currentTimeMillis())
                     .putLong("last_success_" + trusted.id, System.currentTimeMillis())
                     .remove("manual_test_until")
                     .apply()
-                NetworkStatusHint.requestAfterVerifiedOnline(context)
+                NetworkStatusHint.requestAfterVerifiedOnline(context, snapshot.network)
                 return finish(Outcome.RECOVERED, "Internet restored")
             }
+            CredentialVault.recordFailedAttempt(context, account, System.currentTimeMillis())
             val confirmedOutcome = ConnectionObservation.outcomeFor(state)
             if (confirmedOutcome.stopsAutomaticSubmission) return finish(confirmedOutcome, confirmed.details)
             return finish(Outcome.VERIFY_FAILED, submission.summary + ". " + confirmed.details)
@@ -157,6 +174,9 @@ object SessionEngine {
             Thread.currentThread().interrupt()
             return finish(Outcome.UNKNOWN, "Check interrupted")
         } catch (e: Exception) {
+            if (submitted) {
+                activeAccount?.let { CredentialVault.recordFailedAttempt(context, it, System.currentTimeMillis()) }
+            }
             return finish(Outcome.FAILED, "Connection check failed (" + e.javaClass.simpleName + ")")
         } finally {
             running.set(false)

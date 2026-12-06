@@ -172,7 +172,11 @@ object CredentialVault {
         val next = items.firstOrNull { it.id == state.defaultId }?.id ?: items.firstOrNull()?.id
         if (!store(context, Vault(next, items))) return false
         context.getSharedPreferences("profile", Context.MODE_PRIVATE).edit()
-            .remove(rejectionKey(id)).remove(attemptKey(id)).remove(attemptKey(id) + "_revision").apply()
+            .remove(rejectionKey(id))
+            .remove(attemptKey(id)).remove(attemptKey(id) + "_revision")
+            .remove(failedAttemptKey(id)).remove(failedAttemptKey(id) + "_revision")
+            .remove(failedAttemptKey(id) + "_streak")
+            .apply()
         TrustedNetworks.unassignDeletedLogin(context, id)
         return true
     }
@@ -197,6 +201,7 @@ object CredentialVault {
 
     private fun rejectionKey(id: String) = "login_rejection_$id"
     private fun attemptKey(id: String) = "login_attempt_$id"
+    private fun failedAttemptKey(id: String) = "login_failed_attempt_$id"
 
     internal fun wasRejected(context: Context, login: ResolvedLogin): Boolean =
         context.getSharedPreferences("profile", Context.MODE_PRIVATE)
@@ -227,6 +232,52 @@ object CredentialVault {
             .putLong("login_attempts_total", prefs.getLong("login_attempts_total", 0L) + 1L)
             .apply()
     }
+
+    internal fun lastFailedAttempt(context: Context, login: ResolvedLogin): Long {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        return if (prefs.getString(key + "_revision", null) == login.revision) prefs.getLong(key, 0L)
+            else 0L
+    }
+
+    internal fun failureStreak(context: Context, login: ResolvedLogin): Int {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        return if (prefs.getString(key + "_revision", null) == login.revision) prefs.getInt(key + "_streak", 0)
+            else 0
+    }
+
+    internal fun recordFailedAttempt(context: Context, login: ResolvedLogin, time: Long) {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        val previousStreak = if (prefs.getString(key + "_revision", null) == login.revision)
+            prefs.getInt(key + "_streak", 0) else 0
+        prefs.edit()
+            .putLong(key, time)
+            .putString(key + "_revision", login.revision)
+            .putInt(key + "_streak", previousStreak + 1)
+            .putBoolean("has_failure_cooldown", true)
+            .apply()
+    }
+
+    internal fun clearFailedAttempt(context: Context, login: ResolvedLogin) {
+        val prefs = context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+        val key = failedAttemptKey(login.id)
+        val hasRemaining = prefs.all.keys.any { k ->
+            k.startsWith("login_failed_attempt_") &&
+                !k.endsWith("_revision") && !k.endsWith("_streak") && k != key
+        }
+        prefs.edit()
+            .remove(key)
+            .remove(key + "_revision")
+            .remove(key + "_streak")
+            .putBoolean("has_failure_cooldown", hasRemaining)
+            .apply()
+    }
+
+    internal fun hasPendingFailureCooldown(context: Context): Boolean =
+        context.getSharedPreferences("profile", Context.MODE_PRIVATE)
+            .getBoolean("has_failure_cooldown", false)
 
     fun hasLoginFor(context: Context, profile: TrustedNetworks.Profile): Boolean =
         resolve(context, profile) != null

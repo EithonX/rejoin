@@ -126,7 +126,33 @@ abstract class RejoinActivity : ComponentActivity() {
                 if (RecoveryPrefs.enable(this)) onWifiPermissionResult()
                 else notice("Couldn’t restart checks", "Try again in a moment.")
             }
+            BackgroundHealth.Issue.OPTIMIZED -> requestUnrestrictedBattery()
             else -> openAppSettings()
+        }
+    }
+
+    protected fun requestUnrestrictedBattery() {
+        try {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.fromParts("package", packageName, null)))
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                openAppSettings()
+            }
+        }
+    }
+
+    protected fun openNotificationListenerSettings() {
+        try {
+            startActivity(PortalNotificationListener.settingsIntent(this))
+        } catch (_: ActivityNotFoundException) {
+            try {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            } catch (_: ActivityNotFoundException) {
+                openAppSettings()
+            }
         }
     }
 

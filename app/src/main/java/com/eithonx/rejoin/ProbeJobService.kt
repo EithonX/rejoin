@@ -13,10 +13,7 @@ class ProbeJobService : JobService() {
 
     override fun onStartJob(params: JobParameters): Boolean {
         if (!RecoveryPrefs.enabled(this) || jobs.containsKey(params.jobId)) return false
-        prefs.edit()
-            .putLong("background_last_started", System.currentTimeMillis())
-            .putString("background_state", "checking")
-            .apply()
+        RecoveryScheduler.recordBackgroundStart(applicationContext)
 
         val thread = Thread({
             val result = try {
@@ -34,14 +31,7 @@ class ProbeJobService : JobService() {
             main.post {
                 if (jobs[params.jobId] !== completed) return@post
                 jobs.remove(params.jobId)
-                val update = prefs.edit().putString("background_state", "finished")
-                if (result != null && !result.busy) {
-                    update.putLong("background_last_finished", System.currentTimeMillis())
-                        .putString("background_last_result", result.message.take(220))
-                        .putInt("background_job_id", params.jobId)
-                }
-                update.apply()
-                RecoveryScheduler.rearmAfterCheck(applicationContext)
+                RecoveryScheduler.finishBackgroundRun(applicationContext, result, params.jobId)
                 jobFinished(params, false)
             }
         }, "Rejoin-background-check")

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -42,6 +43,7 @@ class ProtectionActivity : RejoinActivity() {
                 TrustedNetworks.all(this).any { CredentialVault.hasLoginFor(this, it) }
         }
         val mode = remember(revision) { RecoveryPrefs.mode(this) }
+        val listenerEnabled = remember(revision) { PortalNotificationListener.isEnabled(this) }
 
         Page("Auto sign-in") {
             if (!configured && !health.enabled) {
@@ -62,10 +64,16 @@ class ProtectionActivity : RejoinActivity() {
                     }
                 }
                 val issue = health.issue
-                if (issue?.required == true) PermissionNotice(issue) { resolveBackgroundIssue(issue) }
+                if (issue != null) PermissionNotice(issue) { resolveBackgroundIssue(issue) }
                 SectionLabel("Background checks")
-                ListGroup { ActionRow("Fallback check frequency", mode.label) { choosePace(mode) } }
-                if (issue == BackgroundHealth.Issue.OPTIMIZED) BodyText(issue.detail)
+                ListGroup {
+                    ActionRow("Fallback check frequency", mode.label) { choosePace(mode) }
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                    ActionRow(
+                        "Portal notification trigger",
+                        if (listenerEnabled) "On · Instant wake" else "Off · Optional"
+                    ) { openNotificationListenerSettings() }
+                }
                 if (health.lastRun > 0) BodyText("Last check " +
                     DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(health.lastRun)))
             }
@@ -103,7 +111,10 @@ class ProtectionActivity : RejoinActivity() {
                             ActionRow(mode.label, detail) {
                                 val value = if (mode == RecoveryPolicy.Mode.BALANCED) "balanced" else "responsive"
                                 prefs.edit().putString("recovery_mode", value).apply()
-                                if (RecoveryPrefs.enabled(this)) RecoveryScheduler.schedulePeriodic(this)
+                                if (RecoveryPrefs.enabled(this)) {
+                                    RecoveryScheduler.schedulePeriodic(this)
+                                    RecoveryScheduler.scheduleIdleCheck(this, force = true)
+                                }
                                 dismiss()
                                 revision++
                             }

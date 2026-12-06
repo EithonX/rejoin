@@ -46,6 +46,17 @@ object RecoveryPolicy {
 
     fun selectedMode(text: String?): Mode =
         if (text.equals("responsive", true)) Mode.RESPONSIVE else Mode.BALANCED
+
+    fun failureCooldownMs(streak: Int): Long {
+        if (streak <= 0) return 0L
+        val minutes = when (streak) {
+            1 -> 2L
+            2 -> 4L
+            3 -> 8L
+            else -> 15L
+        }
+        return minutes * 60_000L
+    }
 }
 
 object RecoveryPrefs {

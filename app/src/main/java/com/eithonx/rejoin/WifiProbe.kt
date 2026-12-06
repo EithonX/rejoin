@@ -7,14 +7,19 @@ import android.location.LocationManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.wifi.WifiManager
-import java.io.ByteArrayOutputStream
-import android.os.Build
+import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
+import android.os.Build
+import java.io.ByteArrayOutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * All probes use the selected Wi-Fi socket, never mobile data.
@@ -26,11 +31,6 @@ object WifiProbe {
     data class Snapshot(val network: Network, val ssid: String, val bssid: String)
     data class Result(val status: String, val code: Int?, val matched: Boolean)
 
-    /**
-     * Resolve the real Wi-Fi Network rather than trusting Android's default route,
-     * which may be cellular or a VPN while CU authentication is expired.
-     * Prefer modern per-Network WifiInfo; use the legacy API only if unambiguous.
-     */
     @Suppress("DEPRECATION")
     fun current(context: Context, requiredNetwork: Network? = null): Snapshot? {
         if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -42,44 +42,99 @@ object WifiProbe {
             cm.getNetworkCapabilities(n)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
         }
         if (wifiNetworks.isEmpty()) return null
-        fun normalize(raw: String?): String? {
-            val value = raw?.removeSurrounding("\"")?.trim().orEmpty()
-            if (value.isBlank() || value == WifiManager.UNKNOWN_SSID ||
-                value == "<unknown ssid>") return null
-            return value
-        }
-        fun validBssid(value: String?): Boolean {
-            return !value.isNullOrBlank() && !value.equals("02:00:00:00:00:00", true)
-        }
         val trustedProfiles = TrustedNetworks.all(context)
         var fallback: Snapshot? = null
         for (network in wifiNetworks) {
             val cap = cm.getNetworkCapabilities(network)
             val modern = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
                 cap?.transportInfo as? WifiInfo else null
-            val ssid = normalize(modern?.ssid)
-            val bssid = modern?.bssid
-            if (ssid != null && validBssid(bssid)) {
-                val snap = Snapshot(network, ssid, bssid!!)
-                if (trustedProfiles.any { TrustedNetworks.matches(it, ssid, bssid!!) }) return snap
+            val snap = snapshotFrom(network, modern)
+            if (snap != null) {
+                if (trustedProfiles.any { TrustedNetworks.matches(it, snap.ssid, snap.bssid) }) return snap
                 fallback = fallback ?: snap
             }
         }
         if (fallback != null) return fallback
-        // API 31+ can redact transportInfo if background location isn't allowed.
-        // Avoid attributing Wi-Fi identity to an arbitrary network in multi-Wi-Fi mode.
-        val connectedWifi = if (requiredNetwork == null) wifiNetworks else cm.allNetworks.filter {
-            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            fetchWifiInfoModern(cm, requiredNetwork, wifiNetworks, trustedProfiles)?.let { return it }
         }
-        val onlyWifi = connectedWifi.singleOrNull() ?: return null
-        if (onlyWifi != wifiNetworks.singleOrNull()) return null
+        val targetWifi = if (requiredNetwork != null) {
+            requiredNetwork.takeIf { it in wifiNetworks } ?: return null
+        } else {
+            wifiNetworks.singleOrNull() ?: return null
+        }
         val info = try {
             val manager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             manager.connectionInfo
         } catch (_: Exception) { null } ?: return null
-        val ssid = normalize(info.ssid) ?: return null
-        if (!validBssid(info.bssid)) return null
-        return Snapshot(onlyWifi, ssid, info.bssid)
+        return snapshotFrom(targetWifi, info)
+    }
+
+    private fun normalizeSsid(raw: String?): String? {
+        val value = raw?.removeSurrounding("\"")?.trim().orEmpty()
+        if (value.isBlank() || value == WifiManager.UNKNOWN_SSID || value == "<unknown ssid>") return null
+        return value
+    }
+
+    private fun validBssid(value: String?): Boolean =
+        !value.isNullOrBlank() && !value.equals("02:00:00:00:00:00", true)
+
+    @Suppress("DEPRECATION")
+    private fun snapshotFrom(network: Network, info: WifiInfo?): Snapshot? {
+        val ssid = normalizeSsid(info?.ssid) ?: return null
+        val bssid = info?.bssid?.takeIf(::validBssid) ?: return null
+        return Snapshot(network, ssid, bssid)
+    }
+
+    private fun fetchWifiInfoModern(
+        cm: ConnectivityManager,
+        target: Network?,
+        wifiNetworks: List<Network>,
+        trustedProfiles: List<TrustedNetworks.Profile>
+    ): Snapshot? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null
+        val latch = CountDownLatch(1)
+        val trustedMatch = AtomicReference<Snapshot?>(null)
+        val fallbackMatch = AtomicReference<Snapshot?>(null)
+        val seen = Collections.synchronizedSet(HashSet<Network>())
+
+        val callback = object : ConnectivityManager.NetworkCallback(
+            ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO
+        ) {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (target != null && network != target) return
+                seen.add(network)
+                val snap = snapshotFrom(network, caps.transportInfo as? WifiInfo)
+                if (snap != null) {
+                    if (trustedProfiles.any { TrustedNetworks.matches(it, snap.ssid, snap.bssid) }) {
+                        trustedMatch.compareAndSet(null, snap)
+                        latch.countDown()
+                        return
+                    }
+                    fallbackMatch.compareAndSet(null, snap)
+                }
+                if (target != null || seen.size >= wifiNetworks.size) {
+                    latch.countDown()
+                }
+            }
+        }
+
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+
+        return try {
+            cm.registerNetworkCallback(request, callback)
+            latch.await(600, TimeUnit.MILLISECONDS)
+            trustedMatch.get() ?: fallbackMatch.get()
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { cm.unregisterNetworkCallback(callback) }
+        }
     }
 
     fun locationEnabled(ctx: Context): Boolean {

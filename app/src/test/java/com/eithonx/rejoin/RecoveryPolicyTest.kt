@@ -36,4 +36,13 @@ class RecoveryPolicyTest {
         assertEquals(RecoveryPolicy.Outcome.FAILED,
             RecoveryPolicy.fromMessage("Portal detected; retry cooldown active"))
     }
+
+    @Test fun failureCooldownStartsShortAndBacksOffWithStreak() {
+        assertEquals(0L, RecoveryPolicy.failureCooldownMs(0))
+        assertEquals(2 * 60_000L, RecoveryPolicy.failureCooldownMs(1))
+        assertEquals(4 * 60_000L, RecoveryPolicy.failureCooldownMs(2))
+        assertEquals(8 * 60_000L, RecoveryPolicy.failureCooldownMs(3))
+        assertEquals(15 * 60_000L, RecoveryPolicy.failureCooldownMs(4))
+        assertEquals(15 * 60_000L, RecoveryPolicy.failureCooldownMs(10))
+    }
 }

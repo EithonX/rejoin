@@ -1,5 +1,6 @@
 package com.eithonx.rejoin
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
@@ -11,32 +12,36 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Process-independent background recovery.
- *
- * Android's captive portal signal triggers an early check. The persisted
- * periodic job covers portals Android misses, including expiry on the same Wi-Fi.
- */
 object RecoveryScheduler {
     const val JOB_ID = 417
     const val EVENT_JOB_ID = 418
+    internal const val WAKE_SOURCE_NETWORK = 419
+    internal const val WAKE_SOURCE_IDLE_ALARM = 420
+    internal const val WAKE_SOURCE_NOTIFICATION = 421
     internal const val ACTION_NETWORK = "com.eithonx.rejoin.ACTION_WIFI_AVAILABLE"
+    internal const val ACTION_IDLE_CHECK = "com.eithonx.rejoin.ACTION_IDLE_CHECK"
+    internal const val ACTION_WIFI_JOINED = "com.eithonx.rejoin.ACTION_WIFI_JOINED"
     private const val PROFILE = "profile"
+    private const val SCHEDULE_SCHEMA = 2
 
     private fun scheduler(context: Context): JobScheduler =
         context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
 
-    internal fun wifiRequest(captiveOnly: Boolean = false): NetworkRequest = NetworkRequest.Builder().apply {
-        if (Build.VERSION.SDK_INT >= 30) clearCapabilities()
-        else {
-            removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-            removeCapability(NetworkCapabilities.NET_CAPABILITY_TRUSTED)
-            removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-        }
-        addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-        if (captiveOnly) addCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
-    }.build()
+    internal fun wifiRequest(captiveOnly: Boolean = false): NetworkRequest =
+        NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .apply {
+                if (captiveOnly) addCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            }
+            .build()
 
     private fun wifiConstraint(builder: JobInfo.Builder): JobInfo.Builder {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P)
@@ -67,48 +72,200 @@ object RecoveryScheduler {
             setPersisted(true)
         }.build()
         return try {
+            val prefs = context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE)
             val manager = scheduler(context)
             val old = manager.periodicJob()
-            // Replacing an identical periodic job unnecessarily resets its cadence.
-            if (old != null && old.isPeriodic && old.intervalMillis == period) return true
+            val schemaMatches = prefs.getInt("schedule_schema", 0) == SCHEDULE_SCHEMA
+            if (old != null && old.isPeriodic && old.intervalMillis == period && schemaMatches) return true
             val ok = manager.schedule(job) == JobScheduler.RESULT_SUCCESS
-            if (ok) context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE).edit()
-                .putLong("schedule_registered_at", System.currentTimeMillis()).apply()
+            if (ok) prefs.edit()
+                .putLong("schedule_registered_at", System.currentTimeMillis())
+                .putInt("schedule_schema", SCHEDULE_SCHEMA)
+                .apply()
             ok
         } catch (_: Exception) { false }
     }
 
-    fun scheduleEvent(context: Context, delayMs: Long = 15_000L): Boolean {
-        if (!RecoveryPrefs.enabled(context) || eventCandidate(context) == null) return false
-        val delay = delayMs.coerceIn(5_000L, 2L * 60_000L)
-        val builder = wifiConstraint(JobInfo.Builder(
-            EVENT_JOB_ID, ComponentName(context, ProbeJobService::class.java)
-        )).setMinimumLatency(delay)
+    fun scheduleEvent(context: Context, delayMs: Long = 15_000L, network: Network? = null): Boolean {
+        if (!RecoveryPrefs.enabled(context) || eventCandidate(context, network) == null) return false
+        val manager = scheduler(context)
+        if (delayMs <= 0L && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val ok = try {
+                val expedited = wifiConstraint(
+                    JobInfo.Builder(EVENT_JOB_ID, ComponentName(context, ProbeJobService::class.java))
+                ).setExpedited(true).build()
+                manager.schedule(expedited) == JobScheduler.RESULT_SUCCESS
+            } catch (_: Exception) { false }
+            if (ok) return true
+        }
+        val fallback = wifiConstraint(
+            JobInfo.Builder(EVENT_JOB_ID, ComponentName(context, ProbeJobService::class.java))
+        ).apply {
+            if (delayMs <= 0L) {
+                setOverrideDeadline(30_000L)
+            } else {
+                val delay = delayMs.coerceIn(5_000L, 2L * 60_000L)
+                setMinimumLatency(delay)
+                setOverrideDeadline(delay + 30_000L)
+            }
+        }.build()
         return try {
-            scheduler(context).schedule(builder.build()) == JobScheduler.RESULT_SUCCESS
+            manager.schedule(fallback) == JobScheduler.RESULT_SUCCESS
         } catch (_: Exception) { false }
     }
 
     fun schedule(context: Context, delayMs: Long): Boolean {
         val periodic = schedulePeriodic(context)
-        if (periodic) scheduleEvent(context, delayMs)
+        if (periodic) {
+            scheduleEvent(context, delayMs)
+            scheduleIdleCheck(context, force = false)
+        }
         return periodic
     }
 
-    private fun wifiIntent(context: Context): PendingIntent =
-        PendingIntent.getBroadcast(
-            context, 81,
-            Intent(context, NetworkWakeReceiver::class.java).apply { action = ACTION_NETWORK },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    private fun wifiIntent(context: Context): PendingIntent {
+        val appCtx = context.applicationContext
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(
+            appCtx, 81,
+            Intent(appCtx, NetworkWakeReceiver::class.java).apply { action = ACTION_NETWORK },
+            flags
         )
+    }
+
+    private fun wifiJoinedIntent(context: Context): PendingIntent {
+        val appCtx = context.applicationContext
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(
+            appCtx, 83,
+            Intent(appCtx, NetworkWakeReceiver::class.java).apply { action = ACTION_WIFI_JOINED },
+            flags
+        )
+    }
+
+    private fun idleAlarmIntent(context: Context): PendingIntent {
+        val appCtx = context.applicationContext
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getBroadcast(
+            appCtx, 82,
+            Intent(appCtx, NetworkWakeReceiver::class.java).apply { action = ACTION_IDLE_CHECK },
+            flags
+        )
+    }
 
     fun registerWifiEvents(context: Context): Boolean {
         if (!RecoveryPrefs.enabled(context)) return false
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val portalPi = wifiIntent(context)
+        val joinedPi = wifiJoinedIntent(context)
+        val prefs = context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE)
         return try {
-            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                .registerNetworkCallback(wifiRequest(captiveOnly = true), wifiIntent(context))
+            runCatching { cm.unregisterNetworkCallback(portalPi) }
+            runCatching { cm.unregisterNetworkCallback(joinedPi) }
+            cm.registerNetworkCallback(wifiRequest(captiveOnly = true), portalPi)
+            cm.registerNetworkCallback(wifiRequest(captiveOnly = false), joinedPi)
+            prefs.edit().remove("last_register_error").apply()
             true
-        } catch (_: Exception) { false }
+        } catch (e: Exception) {
+            prefs.edit()
+                .putString("last_register_error", "${e.javaClass.simpleName}: ${e.message}")
+                .apply()
+            false
+        }
+    }
+
+    internal fun scheduleIdleCheck(
+        context: Context,
+        outcome: RecoveryPolicy.Outcome? = null,
+        force: Boolean = false,
+        wifiSnapshot: WifiProbe.Snapshot? = null
+    ) {
+        if (!RecoveryPrefs.enabled(context)) {
+            cancelIdleCheck(context)
+            return
+        }
+        if (outcome?.stopsAutomaticSubmission == true) {
+            cancelIdleCheck(context)
+            return
+        }
+        val wifi = wifiSnapshot ?: WifiProbe.current(context)
+        val profile = wifi?.let { TrustedNetworks.find(context, it) }
+        if (profile == null) {
+            cancelIdleCheck(context)
+            return
+        }
+        val prefs = context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        if (!force) {
+            val scheduledAt = prefs.getLong("next_idle_check_at", 0L)
+            if (scheduledAt > now + 30_000L) return
+        }
+        val mode = RecoveryPrefs.mode(context)
+        val delayMs = when (outcome) {
+            RecoveryPolicy.Outcome.COOLDOWN,
+            RecoveryPolicy.Outcome.FAILED,
+            RecoveryPolicy.Outcome.PORTAL_FORM_FAILED,
+            RecoveryPolicy.Outcome.VERIFY_FAILED -> {
+                val account = CredentialVault.resolve(context, profile)
+                val streak = account?.let { CredentialVault.failureStreak(context, it) } ?: 1
+                RecoveryPolicy.failureCooldownMs(streak.coerceAtLeast(1)).coerceAtLeast(2 * 60_000L)
+            }
+            else -> RecoveryPolicy.minutes(mode, outcome ?: RecoveryPolicy.Outcome.HEALTHY) * 60_000L
+        }
+        val alarmManager = context.getSystemService(AlarmManager::class.java)
+        try {
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                SystemClock.elapsedRealtime() + delayMs,
+                idleAlarmIntent(context)
+            )
+            prefs.edit().putLong("next_idle_check_at", now + delayMs).apply()
+        } catch (_: Exception) {}
+    }
+
+    internal fun cancelIdleCheck(context: Context) {
+        try {
+            context.getSystemService(AlarmManager::class.java).cancel(idleAlarmIntent(context))
+        } catch (_: Exception) {}
+        context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE).edit()
+            .remove("next_idle_check_at").apply()
+    }
+
+    internal fun recordBackgroundStart(context: Context) {
+        context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE).edit()
+            .putLong("background_last_started", System.currentTimeMillis())
+            .putString("background_state", "checking")
+            .apply()
+    }
+
+    internal fun finishBackgroundRun(
+        context: Context,
+        result: SessionEngine.Result?,
+        sourceId: Int
+    ) {
+        val prefs = context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE)
+        val update = prefs.edit().putString("background_state", "finished")
+        if (result != null && !result.busy) {
+            update.putLong("background_last_finished", System.currentTimeMillis())
+                .putString("background_last_result", result.message.take(220))
+                .putInt("background_job_id", sourceId)
+        }
+        update.apply()
+        if (result != null && !result.busy) {
+            scheduleIdleCheck(context, result.outcome, force = true)
+        }
     }
 
     internal fun eventCandidate(context: Context, network: Network? = null): WifiProbe.Snapshot? {
@@ -123,34 +280,15 @@ object RecoveryScheduler {
         return wifi.takeIf { CredentialVault.hasLoginFor(context, profile) }
     }
 
-    fun onPortalDetected(context: Context) {
-        if (!RecoveryPrefs.enabled(context)) return
-        val prefs = context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE)
-        val now = System.currentTimeMillis()
-        val previous = prefs.getLong("last_wifi_event", 0L)
-        if (previous > 0L && now - previous in 0L..119_999L) return
-        if (scheduleEvent(context)) prefs.edit().putLong("last_wifi_event", now).apply()
-    }
-
-    internal fun rearmAfterCheck(context: Context) {
-        val manager = context.getSystemService(ConnectivityManager::class.java)
-        // Android sends a PendingIntent once. Rearming during the same captive
-        // session would immediately trigger another wakeup.
-        val captiveWifi = manager.allNetworks.any { network ->
-            val caps = manager.getNetworkCapabilities(network) ?: return@any false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
-        }
-        if (!captiveWifi) registerWifiEvents(context)
-    }
-
     fun disable(context: Context) {
         val manager = scheduler(context)
         manager.cancel(JOB_ID)
         manager.cancel(EVENT_JOB_ID)
+        cancelIdleCheck(context)
         try {
-            (context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
-                .unregisterNetworkCallback(wifiIntent(context))
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            runCatching { cm.unregisterNetworkCallback(wifiIntent(context)) }
+            runCatching { cm.unregisterNetworkCallback(wifiJoinedIntent(context)) }
         } catch (_: Exception) {}
         context.getSharedPreferences(PROFILE, Context.MODE_PRIVATE).edit()
             .remove("next_check_at").apply()
@@ -160,15 +298,80 @@ object RecoveryScheduler {
         if (!RecoveryPrefs.enabled(context)) return
         registerWifiEvents(context)
         schedulePeriodic(context)
-        // A boot/update is also an opportunity for a bounded early check.
         scheduleEvent(context, 60_000L)
+        scheduleIdleCheck(context, force = false)
     }
 }
 
 class NetworkWakeReceiver : android.content.BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == RecoveryScheduler.ACTION_NETWORK)
-            RecoveryScheduler.onPortalDetected(context.applicationContext)
+        val action = intent.action ?: return
+        if (action != RecoveryScheduler.ACTION_NETWORK &&
+            action != RecoveryScheduler.ACTION_IDLE_CHECK &&
+            action != RecoveryScheduler.ACTION_WIFI_JOINED) return
+        val appCtx = context.applicationContext
+        if (!RecoveryPrefs.enabled(appCtx)) return
+
+        val network = if (action == RecoveryScheduler.ACTION_NETWORK ||
+            action == RecoveryScheduler.ACTION_WIFI_JOINED) {
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK, Network::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(ConnectivityManager.EXTRA_NETWORK)
+            }
+        } else null
+
+        val pending = goAsync()
+        val finished = AtomicBoolean(false)
+        val mainHandler = Handler(Looper.getMainLooper())
+        lateinit var worker: Thread
+
+        val watchdog = Runnable {
+            if (finished.compareAndSet(false, true)) {
+                worker.interrupt()
+                if (action == RecoveryScheduler.ACTION_NETWORK) {
+                    RecoveryScheduler.scheduleEvent(appCtx, 0L, network)
+                }
+                pending.finish()
+            }
+        }
+        mainHandler.postDelayed(watchdog, 8_000L)
+
+        worker = Thread({
+            try {
+                if (action == RecoveryScheduler.ACTION_WIFI_JOINED) {
+                    val wifi = WifiProbe.current(appCtx, network)
+                    if (wifi != null && TrustedNetworks.find(appCtx, wifi) != null) {
+                        RecoveryScheduler.scheduleIdleCheck(appCtx, wifiSnapshot = wifi, force = false)
+                    }
+                } else {
+                    RecoveryScheduler.recordBackgroundStart(appCtx)
+                    val result = SessionEngine.run(
+                        appCtx,
+                        requiredNetwork = network,
+                        skipConfirmDelay = true
+                    )
+                    if (!finished.get()) {
+                        val sourceId = if (action == RecoveryScheduler.ACTION_NETWORK) {
+                            RecoveryScheduler.WAKE_SOURCE_NETWORK
+                        } else {
+                            RecoveryScheduler.WAKE_SOURCE_IDLE_ALARM
+                        }
+                        RecoveryScheduler.finishBackgroundRun(appCtx, result, sourceId)
+                        if (action == RecoveryScheduler.ACTION_NETWORK && !result.busy &&
+                            result.outcome == RecoveryPolicy.Outcome.UNKNOWN
+                        ) {
+                            RecoveryScheduler.scheduleEvent(appCtx, 15_000L, network)
+                        }
+                    }
+                }
+            } finally {
+                mainHandler.removeCallbacks(watchdog)
+                if (finished.compareAndSet(false, true)) pending.finish()
+            }
+        }, "Rejoin-portal-wake")
+        worker.start()
     }
 }
 

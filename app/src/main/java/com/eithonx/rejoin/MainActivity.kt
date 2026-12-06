@@ -248,6 +248,7 @@ class MainActivity : RejoinActivity() {
         if (RecoveryPrefs.enabled(this)) {
             RecoveryScheduler.schedulePeriodic(this)
             RecoveryScheduler.registerWifiEvents(this)
+            RecoveryScheduler.scheduleIdleCheck(this, force = false)
         }
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -267,6 +268,9 @@ class MainActivity : RejoinActivity() {
                         }
                         androidState = state
                         if (becameOnline) {
+                            if (RecoveryPrefs.enabled(this@MainActivity)) {
+                                RecoveryScheduler.scheduleIdleCheck(this@MainActivity, force = false)
+                            }
                             ReleaseUpdates.refresh(this@MainActivity, connectionRestored = true)
                         } else if (state != InternetVerifier.State.ONLINE) {
                             scheduleForegroundCheck()
