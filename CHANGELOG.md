@@ -2,9 +2,11 @@
 
 ## 2.4.0-rc5
 
-- Fix background captive-portal wakeups by resolving Wi-Fi identity with `FLAG_INCLUDE_LOCATION_INFO` on Android 12+, running portal wakeups directly via `goAsync()` with an 8-second watchdog, preserving required `NetworkRequest` capabilities, and upgrading existing periodic jobs.
+- Fix background captive-portal wakeups by resolving Wi-Fi identity with `FLAG_INCLUDE_LOCATION_INFO` on Android 12+, running portal wakeups directly via `goAsync()` with an 8-second watchdog and per-thread socket cancellation, preserving required `NetworkRequest` capabilities, and upgrading existing periodic jobs.
 - Enforce retry cooldowns only after failed sign-in attempts with exponential backoff, and re-arm an idle-capable `AlarmManager` check when rejoining trusted Wi-Fi.
 - Add an optional `NotificationListenerService` portal trigger and a direct unrestricted-battery prompt in Auto sign-in settings.
+- Exclude VPN interfaces from Wi-Fi selection and detect when an active VPN blocks Wi-Fi sockets without penalizing retry streaks.
+- Harden FortiGate form/cookie parsing, early-exit HTTP framing, non-blocking UI Wi-Fi checks, KeyStore corruption recovery, and SHA-256 / forward key-rotation update verification.
 
 ## 2.4.0-rc4
 
