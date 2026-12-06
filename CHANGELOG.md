@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.4.0-rc5
+
+- Fix background captive-portal wakeups by resolving Wi-Fi identity with `FLAG_INCLUDE_LOCATION_INFO` on Android 12+, running portal wakeups directly via `goAsync()` with an 8-second watchdog, preserving required `NetworkRequest` capabilities, and upgrading existing periodic jobs.
+- Enforce retry cooldowns only after failed sign-in attempts with exponential backoff, and re-arm an idle-capable `AlarmManager` check when rejoining trusted Wi-Fi.
+- Add an optional `NotificationListenerService` portal trigger and a direct unrestricted-battery prompt in Auto sign-in settings.
+
 ## 2.4.0-rc4
 
 - Verify internet access before showing a Wi-Fi sign-in warning after an unexpected redirect. Auto sign-in still pauses when the portal can’t be verified.
